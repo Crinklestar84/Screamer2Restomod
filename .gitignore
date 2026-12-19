@@ -30,3 +30,6 @@ cd/
 # user files
 *.ini
 shot_*.bmp
+kit/
+build_kit/
+mkkit.log

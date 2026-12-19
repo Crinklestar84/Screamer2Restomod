@@ -24,3 +24,12 @@ Work in progress.
 ## Licence
 The code in this repository is under the MIT licence (see LICENSE). Third-party material: THIRD_PARTY.md.
 Screamer 2 and its files belong to their owners; they are not in this repository.
+
+## Installing from the command line
+`tools\mkkit.cmd` makes `kit\` (installer, recompiler, compiler, runtime library). Then:
+
+    kit\s2install.exe <your CD image .cue or .iso> <install folder> <your S2_3DFX.EXE> kit
+
+It checks the CD (volume SCREAM2) and the exe (SHA-1) before writing anything, copies the game files from the CD
+as the original installer did, writes the original default settings, translates the exe to C and builds
+`S2Restomod.exe` (about one minute). A .cue image keeps the CD music; an .iso has none.
