@@ -19,3 +19,7 @@ Output: `build_win64\S2N.exe`. An installer for players is planned.
 
 ## Status
 Work in progress.
+
+## Licence
+The code in this repository is under the MIT licence (see LICENSE). Third-party material: THIRD_PARTY.md.
+Screamer 2 and its files belong to their owners; they are not in this repository.
