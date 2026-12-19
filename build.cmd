@@ -1,5 +1,5 @@
 @echo off
-rem Builds Screamer 2 Native (build_win64\S2N.exe) from this source tree and YOUR copy of S2_3DFX.EXE.
+rem Builds Screamer 2 Restomod (build_win64\S2N.exe) from this source tree and YOUR copy of S2_3DFX.EXE.
 rem   build.cmd path\to\S2_3DFX.EXE
 rem Step 1 builds the recompiler tools\s2rc.c and translates the game exe into src\rc_gen.c (never commit it).
 rem Step 2 compiles the host runtime with it (LLVM clang + lld-link, -nostdinc with win\include, msvcrt.dll;

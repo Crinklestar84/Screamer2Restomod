@@ -1,6 +1,7 @@
-# Screamer 2 Native
+# Screamer 2 Restomod
 
-A native 64-bit Windows port of the 1996 racing game Screamer 2, made by static recompilation.
+The 1996 classic on a modern engine — like a restomod car: original body, new mechanics. A native 64-bit Windows
+port of the racing game Screamer 2, made by static recompilation.
 
 **No game files are in this repository.** You need your own copy of the game:
 - your Screamer 2 CD image (BIN/CUE): game data and CD music;
