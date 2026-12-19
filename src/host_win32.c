@@ -718,6 +718,8 @@ static void pad_poll(void)
 static void poll_commands(void)
 {
     pad_poll();
+    { static int on = -1, last = -1; if (on < 0) on = getenv("S2PADRACELOG") != NULL;   /* test: log the pad's race / menu state changes */
+      if (on) { extern int pad_in_race(void); int r = pad_in_race(); if (r != last) { LOG("pad state: %s", r ? "race" : "menus"); last = r; } } }
     uint32_t now = host_ticks_ms();
     for (int i = 0; i < 8; i++) if (held[i].sc && (int32_t)(now - held[i].release_at) >= 0) {
         if (held[i].sc & 0x80) { kbd_push_scancode(0xe0); }

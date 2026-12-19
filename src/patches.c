@@ -607,7 +607,10 @@ int pad_in_race(void)   /* the controls routine also runs in the menus (their 3D
          * while the results and the REPLAY / CONTINUE menu show over the race; also the attract demo */
         uint8_t f; memcpy(&f, LIN(va_to_lin(0x1396d8 + 0x4c)), 1);
         return !(f & 1); } }
-    return nr3_track_state() != 0;
+    /* race loop not in C (public build: generated code only): a track loaded (when S2NR3 knows it) and car 0 under the
+     * player's control (flags +0x4c bit 0 clear). In the menus' 3D background and the attract demo the AI drives car 0. */
+    if (nr3_track_state() == 0) return 0;
+    { uint8_t f; memcpy(&f, LIN(va_to_lin(0x1396d8 + 0x4c)), 1); return !(f & 1); }
 }
 void pad_controls(CPU *c)
 {

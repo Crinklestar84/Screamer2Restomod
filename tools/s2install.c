@@ -21,9 +21,13 @@
 #include <stdint.h>
 #include <ctype.h>
 #include <stdarg.h>
+#include <winioctl.h>
+#include <ntddcdrm.h>
 
 static const char EXE_SHA1[] = "18fb6c1fade050ddb815e16e5862ebc888cb75ce";   /* S2_3DFX.EXE, 1,055,262 bytes */
 #define RAW 2352
+#define GAME_BYTES (190LL << 20)   /* S2\\ after install */
+#define BUILD_BYTES (120LL << 20)  /* build\\ + the game exe */
 
 static void die(const char *fmt, ...)
 {
@@ -47,20 +51,27 @@ static void sha1_block(Sha1 *s, const uint8_t *p)
     }
     s->h[0] += a; s->h[1] += b; s->h[2] += c; s->h[3] += d; s->h[4] += e;
 }
+static void sha1_init(Sha1 *s) { static const uint32_t h0[5] = { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 }; memcpy(s->h, h0, sizeof h0); s->n = 0; }
+static void sha1_update(Sha1 *s, const uint8_t *p, size_t n)
+{
+    size_t fill = (size_t)(s->n / 8 % 64); s->n += (uint64_t)n * 8;
+    for (size_t i = 0; i < n; i++) { s->b[fill++] = p[i]; if (fill == 64) { sha1_block(s, s->b); fill = 0; } }
+}
+static void sha1_final(Sha1 *s, char out[41])
+{
+    uint64_t bits = s->n; size_t fill = (size_t)(bits / 8 % 64); s->b[fill++] = 0x80;
+    if (fill > 56) { while (fill < 64) s->b[fill++] = 0; sha1_block(s, s->b); fill = 0; }
+    while (fill < 56) s->b[fill++] = 0;
+    for (int i = 7; i >= 0; i--) s->b[fill++] = (uint8_t)(bits >> (8 * i));
+    sha1_block(s, s->b);
+    for (int i = 0; i < 5; i++) sprintf(out + 8 * i, "%08x", s->h[i]);
+}
 static void sha1_file(const char *path, char out[41])
 {
     FILE *f = fopen(path, "rb"); if (!f) die("cannot read %s", path);
-    Sha1 s = { { 0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0 }, 0, { 0 } };
-    uint8_t buf[65536]; size_t r, fill = 0;
-    while ((r = fread(buf, 1, sizeof buf, f)) > 0)
-        for (size_t i = 0; i < r; i++) { s.b[fill++] = buf[i]; s.n += 8; if (fill == 64) { sha1_block(&s, s.b); fill = 0; } }
-    fclose(f);
-    uint64_t bits = s.n; s.b[fill++] = 0x80;
-    if (fill > 56) { while (fill < 64) s.b[fill++] = 0; sha1_block(&s, s.b); fill = 0; }
-    while (fill < 56) s.b[fill++] = 0;
-    for (int i = 7; i >= 0; i--) s.b[fill++] = (uint8_t)(bits >> (8 * i));
-    sha1_block(&s, s.b);
-    for (int i = 0; i < 5; i++) sprintf(out + 8 * i, "%08x", s.h[i]);
+    Sha1 s; sha1_init(&s); uint8_t buf[65536]; size_t r;
+    while ((r = fread(buf, 1, sizeof buf, f)) > 0) sha1_update(&s, buf, r);
+    fclose(f); sha1_final(&s, out);
 }
 
 /* ---------------------------------------------------------------- files */
@@ -115,20 +126,39 @@ static void read_cue(const char *cue)
 
 /* ---------------------------------------------------------------- ISO 9660 on the data track */
 static FILE *data_f; static int data_2048;
-static void read_sec(long n, uint8_t *out)
+static HANDLE drive_h = INVALID_HANDLE_VALUE; static uint8_t *drive_buf; static long drive_leadout;   /* a real CD in a drive: 2048-byte reads, aligned buffer */
+static int read_sec_try(long n, uint8_t *out)
 {
-    if (_fseeki64(data_f, (long long)n * (data_2048 ? 2048 : RAW) + (data_2048 ? 0 : 16), SEEK_SET) || fread(out, 1, 2048, data_f) != 2048)
-        die("the CD image is too short or damaged (sector %ld)", n);
+    if (drive_h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER o; o.QuadPart = (long long)n * 2048; DWORD got = 0;
+        if (!SetFilePointerEx(drive_h, o, NULL, FILE_BEGIN) || !ReadFile(drive_h, drive_buf, 2048, &got, NULL) || got != 2048) return 0;
+        memcpy(out, drive_buf, 2048); return 1;
+    }
+    return !_fseeki64(data_f, (long long)n * (data_2048 ? 2048 : RAW) + (data_2048 ? 0 : 16), SEEK_SET) && fread(out, 1, 2048, data_f) == 2048;
 }
+static void read_sec(long n, uint8_t *out) { if (!read_sec_try(n, out)) die("the CD image is too short or damaged (sector %ld)", n); }
+
+#include "s2install_cd.h"
 static const char *skip_top[] = { "FILES", "START0", "START1", "DRV" };   /* the original installer's own files */
-static int ncopied; static long long bytes_copied;
-static void copy_extent(long lba, uint32_t size, const char *out)
+static int ncopied, nfound, verify_only; static long long bytes_copied; static char cd_seen[NCDFILES];
+static const CdFile *cd_lookup(const char *path)
+{
+    for (int k = 0; k < NCDFILES; k++) if (!_stricmp(cd_files[k].path, path)) { cd_seen[k] = 1; return &cd_files[k]; }
+    return NULL;
+}
+static void copy_extent(long lba, uint32_t size, const char *out, const CdFile *ref)
 {
     FILE *o = fopen(out, "wb"); if (!o) die("cannot write %s", out);
-    uint8_t s[2048];
-    for (uint32_t done = 0; done < size; done += 2048) { read_sec(lba++, s); uint32_t k = size - done < 2048 ? size - done : 2048; if (fwrite(s, 1, k, o) != k) die("cannot write %s (disk full?)", out); }
+    uint8_t s[2048]; Sha1 h; sha1_init(&h);
+    for (uint32_t done = 0; done < size; done += 2048) {
+        read_sec(lba++, s); uint32_t k = size - done < 2048 ? size - done : 2048; sha1_update(&h, s, k);
+        if (fwrite(s, 1, k, o) != k) die("cannot write %s (disk full?)", out);
+    }
     fclose(o); ncopied++; bytes_copied += size;
+    if (ref) { char d[41]; sha1_final(&h, d); if (strcmp(d, ref->sha1)) die("the CD image is damaged: %s differs from the Screamer 2 CD", ref->path); }
 }
+/* the tree, with the files the original installer copies: copied into dest\S2 (checked against cd_files), or with
+ * verify_only only compared by name and size */
 static void walk(long lba, uint32_t size, const char *path, const char *dest, int top)
 {
     uint8_t *d = malloc(size + 2048); if (!d) die("out of memory");
@@ -144,12 +174,22 @@ static void walk(long lba, uint32_t size, const char *path, const char *dest, in
             char sub[MAX_PATH]; snprintf(sub, sizeof sub, "%s%s%s", path, *path ? "\\" : "", name);
             if (r[25] & 2) {
                 int skip = 0; if (top) for (int k = 0; k < 4; k++) if (!_stricmp(name, skip_top[k])) skip = 1;
-                if (!skip) { char o[MAX_PATH]; snprintf(o, sizeof o, "%s\\S2\\%s", dest, sub); mkdirs(o); walk(elba, esz, sub, dest, 0); }
-            } else if (!top) { char o[MAX_PATH]; snprintf(o, sizeof o, "%s\\S2\\%s", dest, sub); copy_extent(elba, esz, o); }
+                if (!skip) { char o[MAX_PATH]; snprintf(o, sizeof o, "%s\\S2\\%s", dest, sub); if (!verify_only) mkdirs(o); walk(elba, esz, sub, dest, 0); }
+            } else if (!top) {
+                const CdFile *ref = cd_lookup(sub);
+                if (ref && ref->size != esz) die("the CD image is damaged: %s has the wrong size", sub);
+                if (ref) nfound++;
+                if (!verify_only) { char o[MAX_PATH]; snprintf(o, sizeof o, "%s\\S2\\%s", dest, sub); copy_extent(elba, esz, o, ref); }
+            }
         }
         i += l;
     }
     free(d);
+}
+static void check_all_found(void)
+{
+    if (nfound == NCDFILES) return;
+    for (int k = 0; k < NCDFILES; k++) if (!cd_seen[k]) die("the CD image is incomplete: %d game files missing (%s, ...)", NCDFILES - nfound, cd_files[k].path);
 }
 
 /* ---------------------------------------------------------------- one-file image */
@@ -163,14 +203,51 @@ static void copy_range(FILE *in, long long from, long long n, FILE *out, long lo
         n -= k; *done += k; static int last = -1; int pc = (int)(*done * 100 / total); if (pc != last) { last = pc; printf("PROGRESS %d\n", pc); fflush(stdout); }
     }
 }
+/* size of the one-file image written in step 5 */
+static long long image_bytes(void)
+{
+    if (drive_h != INVALID_HANDLE_VALUE) return (long long)drive_leadout * RAW;
+    long long total = 0;
+    for (int i = 0; i < nfiles; i++) { FILE *f = fopen(files[i], "rb"); if (!f) die("cannot open %s", files[i]); _fseeki64(f, 0, SEEK_END); total += _ftelli64(f); fclose(f); }
+    return trk[0].mode2048 ? total / 2048 * RAW : total;
+}
+/* a real CD: data sectors read cooked and stored as raw sectors (user data at +16, as cdrom.c reads them), music read raw
+ * (CDDA, 2352 bytes); a sector that cannot be read (the gap after the data track) is stored as zeros */
+static void write_image_drive(const char *dest, FILE *out)
+{
+    static uint8_t r[RAW * 20]; uint8_t s[2048];
+    for (long lba = 0; lba < drive_leadout;) {
+        int t = 0; for (int k = 0; k < ntrk; k++) if (trk[k].index1 <= lba) t = k;
+        int n = 1;
+        if (trk[t].audio) {
+            long end = t + 1 < ntrk ? trk[t + 1].index1 : drive_leadout; n = (int)(end - lba < 20 ? end - lba : 20);
+            RAW_READ_INFO ri; ri.DiskOffset.QuadPart = (long long)lba * 2048; ri.SectorCount = n; ri.TrackMode = CDDA; DWORD got = 0;
+            if (!DeviceIoControl(drive_h, IOCTL_CDROM_RAW_READ, &ri, sizeof ri, drive_buf, RAW * n, &got, NULL) || got != (DWORD)(RAW * n)) {
+                n = 1; ri.SectorCount = 1;   /* one at a time, zeros if still unreadable */
+                if (!DeviceIoControl(drive_h, IOCTL_CDROM_RAW_READ, &ri, sizeof ri, drive_buf, RAW, &got, NULL) || got != RAW) memset(drive_buf, 0, RAW);
+            }
+            memcpy(r, drive_buf, (size_t)RAW * n);
+        } else {
+            memset(r, 0, RAW);
+            if (read_sec_try(lba, s)) { memset(r + 1, 0xff, 10); r[15] = 1; memcpy(r + 16, s, 2048); }
+        }
+        if (fwrite(r, RAW, (size_t)n, out) != (size_t)n) die("cannot write the CD image copy (disk full?)");
+        lba += n;
+        static int last = -1; int pc = (int)((long long)lba * 100 / drive_leadout); if (pc != last) { last = pc; printf("PROGRESS %d\n", pc); fflush(stdout); }
+    }
+}
 static void write_image(const char *dest)
 {
     char bin[MAX_PATH], cue[MAX_PATH]; snprintf(bin, sizeof bin, "%s\\cd\\SCREAM2.bin", dest); snprintf(cue, sizeof cue, "%s\\cd\\SCREAM2.cue", dest);
     FILE *out = fopen(bin, "wb"); if (!out) die("cannot write %s", bin);
     long long total = 0, done = 0, start[99];
-    for (int i = 0; i < nfiles; i++) { FILE *f = fopen(files[i], "rb"); if (!f) die("cannot open %s", files[i]); _fseeki64(f, 0, SEEK_END); total += _ftelli64(f); fclose(f); }
+    if (drive_h == INVALID_HANDLE_VALUE) for (int i = 0; i < nfiles; i++) { FILE *f = fopen(files[i], "rb"); if (!f) die("cannot open %s", files[i]); _fseeki64(f, 0, SEEK_END); total += _ftelli64(f); fclose(f); }
     char text[8192]; int tl = snprintf(text, sizeof text, "FILE \"SCREAM2.bin\" BINARY\n");
-    if (trk[0].mode2048) {   /* ISO: each 2048-byte sector becomes a raw one (user data at +16, as cdrom.c reads it) */
+    if (drive_h != INVALID_HANDLE_VALUE) {
+        write_image_drive(dest, out);
+        for (int i = 0; i < ntrk; i++) { long a = trk[i].index1;
+            tl += snprintf(text + tl, sizeof text - tl, "  TRACK %02d %s\n    INDEX 01 %02ld:%02ld:%02ld\n", trk[i].number, trk[i].audio ? "AUDIO" : "MODE1/2352", a / 4500, a / 75 % 60, a % 75); }
+    } else if (trk[0].mode2048) {   /* ISO: each 2048-byte sector becomes a raw one (user data at +16, as cdrom.c reads it) */
         FILE *f = fopen(files[0], "rb"); uint8_t s[2048], r[RAW];
         for (long long n = 0; fread(s, 1, 2048, f) == 2048; n++) {
             memset(r, 0, RAW); memset(r + 1, 0xff, 10); memcpy(r + 16, s, 2048); r[15] = 1;
@@ -209,11 +286,31 @@ static void run(const char *cmd, const char *what)
 static int open_cd(const char *img, uint8_t *pvd)
 {
     size_t il = strlen(img);
+    if ((il == 2 || il == 3) && isalpha((unsigned char)img[0]) && img[1] == ':') {   /* a real CD in drive X: */
+        char dev[16]; snprintf(dev, sizeof dev, "\\\\.\\%c:", img[0]);
+        drive_h = CreateFileA(dev, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+        if (drive_h == INVALID_HANDLE_VALUE) die("cannot open the CD drive %c: (is a CD in it?)", img[0]);
+        drive_buf = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        CDROM_TOC toc; DWORD got;
+        if (!DeviceIoControl(drive_h, IOCTL_CDROM_READ_TOC, NULL, 0, &toc, sizeof toc, &got, NULL)) die("cannot read the CD's table of contents (is a CD in the drive?)");
+        ntrk = 0; nfiles = 1; snprintf(files[0], MAX_PATH, "%s", img);
+        for (int t = toc.FirstTrack; t <= toc.LastTrack && ntrk < 99; t++) {
+            TRACK_DATA *d = &toc.TrackData[t - toc.FirstTrack]; Track *k = &trk[ntrk++]; memset(k, 0, sizeof *k);
+            k->number = d->TrackNumber; k->audio = !(d->Control & 4);
+            k->index1 = ((long)d->Address[1] * 60 + d->Address[2]) * 75 + d->Address[3] - 150;
+        }
+        TRACK_DATA *lo = &toc.TrackData[toc.LastTrack - toc.FirstTrack + 1];
+        drive_leadout = ((long)lo->Address[1] * 60 + lo->Address[2]) * 75 + lo->Address[3] - 150;
+        if (!ntrk || trk[0].audio) die("the first track of this CD is not a data track");
+        read_sec(16, pvd);
+        goto volume;
+    }
     if (il > 4 && !_stricmp(img + il - 4, ".iso")) { nfiles = 1; snprintf(files[0], MAX_PATH, "%s", img); ntrk = 1; memset(trk, 0, sizeof trk[0]); trk[0].number = 1; trk[0].mode2048 = 1; }
     else read_cue(img);
     data_f = fopen(files[trk[0].fileidx], "rb"); if (!data_f) die("cannot open %s", files[trk[0].fileidx]);
     data_2048 = trk[0].mode2048;
     read_sec(trk[0].index1 + 16, pvd);
+volume:
     if (memcmp(pvd + 1, "CD001", 5)) die("this is not a CD-ROM image (no ISO 9660 volume)");
     char vol[33] = { 0 }; memcpy(vol, pvd + 40, 32); for (int k = 31; k >= 0 && vol[k] == ' '; k--) vol[k] = 0;
     if (strcmp(vol, "SCREAM2")) die("this CD is \"%s\", not Screamer 2 (SCREAM2)", vol);
@@ -228,7 +325,10 @@ static void check_exe(const char *exe)
 int main(int argc, char **argv)
 {
     /* quick checks for the launcher: --check-cd <image> prints "OK <music tracks>", --check-exe <file> prints "OK" */
-    if (argc == 3 && !strcmp(argv[1], "--check-cd")) { uint8_t pvd[2048]; int n = open_cd(argv[2], pvd); printf("OK %d\n", n); return 0; }
+    if (argc == 3 && !strcmp(argv[1], "--check-cd")) {   /* volume name + every game file present with its size */
+        uint8_t pvd[2048]; int n = open_cd(argv[2], pvd); verify_only = 1;
+        walk(*(uint32_t *)(pvd + 156 + 2), *(uint32_t *)(pvd + 156 + 10), "", "", 1); check_all_found();
+        printf("OK %d %lld\n", n, (image_bytes() + GAME_BYTES + BUILD_BYTES) >> 20); return 0; }
     if (argc == 3 && !strcmp(argv[1], "--check-exe")) { check_exe(argv[2]); printf("OK\n"); return 0; }
     if (argc != 5) { printf("usage: s2install <image.cue | image.iso> <install folder> <S2_3DFX.EXE> <kit folder>\n"
                             "       s2install --check-cd <image>   |   s2install --check-exe <S2_3DFX.EXE>\n"); return 2; }
@@ -240,10 +340,16 @@ int main(int argc, char **argv)
     uint8_t pvd[2048]; int naudio = open_cd(img, pvd);
     printf("CD: Screamer 2, %d music tracks\n", naudio);
 
+    {   /* disk space: the game files, the one-file CD image, the build */
+        long long need = image_bytes() + GAME_BYTES + BUILD_BYTES; ULARGE_INTEGER fr; char root[MAX_PATH]; snprintf(root, sizeof root, "%.3s", dest);
+        if (GetDiskFreeSpaceExA(root, &fr, NULL, NULL) && (long long)fr.QuadPart < need)
+            die("not enough disk space on %.2s (%lld MB needed, %lld MB free)", dest, need >> 20, (long long)(fr.QuadPart >> 20));
+    }
+
     step(2, "Copying the game files");
     char p[MAX_PATH]; snprintf(p, sizeof p, "%s\\S2", dest); mkdirs(p); snprintf(p, sizeof p, "%s\\cd", dest); mkdirs(p);
     walk(*(uint32_t *)(pvd + 156 + 2), *(uint32_t *)(pvd + 156 + 10), "", dest, 1);
-    fclose(data_f);
+    check_all_found();
     printf("%d files, %lld MB\n", ncopied, bytes_copied >> 20);
     snprintf(p, sizeof p, "%s\\S2\\CONFIG\\DEFCTRL.CFG", dest);
     if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) die("the CD has no CONFIG\\DEFCTRL.CFG: not the expected Screamer 2 CD");
@@ -263,6 +369,8 @@ int main(int argc, char **argv)
 
     step(5, "Copying the CD image (music)");
     write_image(dest);
+    if (data_f) fclose(data_f);
+    if (drive_h != INVALID_HANDLE_VALUE) CloseHandle(drive_h);
 
     step(6, "Translating the game into C");
     char cmd[8192], bdir[MAX_PATH]; snprintf(bdir, sizeof bdir, "%s\\build", dest); mkdirs(bdir);
