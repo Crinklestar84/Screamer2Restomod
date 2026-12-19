@@ -79,6 +79,10 @@ static RcFn find(uint32_t le)
       if (!init) { init = 1; const char *e = getenv("S2HANDRANGE"); unsigned a_, b_; if (e && sscanf(e, "%x-%x", &a_, &b_) == 2) { lo = a_; hi = b_; LOG("lift: functions %x..%x stay original", lo, hi); } }
       if (le >= lo && le <= hi) skip = 1; }
     if (skip) return 0;   /* skipped: neither hand nor lifted */
+    /* env S2HANDKEEP=fn (hex): only this hand runs, every other function is the generated code (test: the public build under the race step's step log) */
+    { static uint32_t keep; static int keep_init; if (!keep_init) { keep_init = 1; const char *k = getenv("S2HANDKEEP"); keep = 0; if (k) for (; *k; k++) keep = keep * 16 + (uint32_t)(*k <= 0x39 ? *k - 0x30 : (*k | 0x20) - 0x57); if (keep) LOG("lift: hand %x kept", keep); }
+      if (keep && le != keep) return 0;   /* everything else: generated code only (neither hand nor lifted), as the public build */
+      if (keep) { int l = 0, h = nh - 1; while (l <= h) { int m = (l + h) / 2; if (hle[m] == le) { last_hand = 1; return hfn[m]; } if (hle[m] < le) l = m + 1; else h = m - 1; } } }
     if (!hand_off) { int l = 0, h = nh - 1; while (l <= h) { int m = (l + h) / 2; if (hle[m] == le) { last_hand = 1; return hfn[m]; } if (hle[m] < le) l = m + 1; else h = m - 1; } }
     int l = 0, h = rc_nlifts - 1;
     while (l <= h) { int m = (l + h) / 2; if (rc_lifts[m].le == le) return rc_lifts[m].fn; if (rc_lifts[m].le < le) l = m + 1; else h = m - 1; }

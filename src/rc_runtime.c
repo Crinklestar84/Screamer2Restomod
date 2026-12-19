@@ -636,10 +636,24 @@ void rc_crash_info(void)
 
 #endif
 /* ---- dispatcher (rc_runtime.h) */
+/* the race loop 0x34768 in the generated code (public build: no hand version to say "in a race"): a wrapper marks it
+ * for the controller (patches.c pad_in_race reads s2_race_loop), as the hand version does */
+static RcFn race_orig;
+static void race_wrap(RcCpu *c)
+{
+    extern int s2_race_loop;
+    s2_race_loop = 1; LOG("race loop: enter");
+    race_orig(c);
+    s2_race_loop = 0; LOG("race loop: leave");
+}
 RcFn rc_lookup(uint32_t addr)
 {
     uint32_t le = addr - rc_delta; int l = 0, h = rc_nfuncs - 1;
-    while (l <= h) { int m = (l + h) / 2; if (rc_funcs[m].le == le) return rc_funcs[m].fn; if (rc_funcs[m].le < le) l = m + 1; else h = m - 1; }
+    while (l <= h) { int m = (l + h) / 2;
+        if (rc_funcs[m].le == le) {
+            if (le == 0x34768u) { extern const int rc_nhand; if (!rc_nhand) { race_orig = rc_funcs[m].fn; return race_wrap; } }
+            return rc_funcs[m].fn; }
+        if (rc_funcs[m].le < le) l = m + 1; else h = m - 1; }
     return 0;
 }
 static struct { uint32_t le, site, n; } misses[64]; static int nmiss;
