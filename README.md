@@ -16,10 +16,10 @@ Needs LLVM for Windows (clang, lld-link) and the Windows SDK (dxc for the shader
 
     build.cmd path\to\S2_3DFX.EXE
 
-Output: `build_win64\S2N.exe`. An installer for players is planned.
+Output: `build_win64\S2N.exe`.
 
 ## Status
-Work in progress.
+Version 0.0.1, the first public version (CHANGELOG.md). Work in progress.
 
 ## Licence
 The code in this repository is under the MIT licence (see LICENSE). Third-party material: THIRD_PARTY.md.
@@ -35,5 +35,11 @@ as the original installer did, writes the original default settings, translates 
 `S2Restomod.exe` (about one minute). A .cue image keeps the CD music; an .iso has none.
 
 ## For players
-`kit\Screamer2Restomod.exe`: choose your CD image (a green tick shows it is the Screamer 2 CD), press INSTALL, then
-PLAY. It installs into `%LOCALAPPDATA%\Screamer2Restomod`; the Uninstall button removes that folder.
+Download `Screamer2Restomod-<version>.zip` and `S2_3DFX.EXE` from the release page, unzip, run
+`Screamer2Restomod.exe`: choose your CD image (or the Screamer 2 CD in your drive), press INSTALL, then PLAY.
+Every game file is checked against the Screamer 2 CD. The default install folder is
+`%LOCALAPPDATA%\Screamer2Restomod` (Change... picks another one). Uninstall from the program or from Windows
+Settings > Apps. Details: `tools/LISEZMOI-README.txt` (French / English), changes: CHANGELOG.md.
+
+## Making a release
+`tools\mkkit.cmd` then `tools\mkrelease.cmd`: `dist\Screamer2Restomod-<version>.zip` (version in VERSION).

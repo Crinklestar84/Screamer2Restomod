@@ -25,6 +25,7 @@
 static int fr, noask;   /* noask: env S2R_NOASK (tests) skips the confirmation and information boxes */
 #define T(e, f) (fr ? L##f : L##e)
 #define APP L"Screamer 2 Restomod"
+#define VERSION L"0.0.1"
 #define REG_APP L"Software\\Screamer2Restomod"
 #define REG_UNINST L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Screamer2Restomod"
 #define DIRNAME L"Screamer2Restomod"
@@ -73,11 +74,12 @@ static void register_install(void)
 {
     wchar_t copy[MAX_PATH], cmd[MAX_PATH + 32], icon[MAX_PATH]; join(copy, dest, L"Screamer2Restomod.exe");
     if (_wcsicmp(copy, me_path)) CopyFileW(me_path, copy, FALSE);
+    if (_wgetenv(L"S2R_DEST")) return;   /* test installs (env S2R_DEST) leave the registry alone */
     HKEY k;
     if (!RegCreateKeyExW(HKEY_CURRENT_USER, REG_APP, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL)) { reg_set_str(k, L"InstallDir", dest); RegCloseKey(k); }
     if (!RegCreateKeyExW(HKEY_CURRENT_USER, REG_UNINST, 0, NULL, 0, KEY_WRITE, NULL, &k, NULL)) {
         swprintf(cmd, MAX_PATH + 32, L"\"%s\" --uninstall", copy); join(icon, dest, L"S2Restomod.exe");
-        reg_set_str(k, L"DisplayName", APP); reg_set_str(k, L"DisplayVersion", L"0.1"); reg_set_str(k, L"Publisher", L"Screamer 2 Restomod contributors");
+        reg_set_str(k, L"DisplayName", APP); reg_set_str(k, L"DisplayVersion", VERSION); reg_set_str(k, L"Publisher", L"Screamer 2 Restomod contributors");
         reg_set_str(k, L"UninstallString", cmd); reg_set_str(k, L"DisplayIcon", icon); reg_set_str(k, L"InstallLocation", dest);
         reg_set_dword(k, L"EstimatedSize", (DWORD)(dir_size(dest) >> 10)); reg_set_dword(k, L"NoModify", 1); reg_set_dword(k, L"NoRepair", 1);
         RegCloseKey(k);
@@ -448,7 +450,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE prev, PWSTR cmdline, int show_)
     wc.hCursor = LoadCursor(NULL, IDC_ARROW); wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
     RegisterClassW(&wc);
     RECT r = { 0, 0, 860, 540 }; DWORD st = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX; AdjustWindowRect(&r, st, FALSE);
-    HWND h = CreateWindowW(L"S2Restomod", APP, st, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
+    HWND h = CreateWindowW(L"S2Restomod", APP L"  " VERSION, st, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, NULL, NULL, inst, NULL);
     ShowWindow(h, show_); UpdateWindow(h);
     MSG msg; while (GetMessageW(&msg, NULL, 0, 0)) { TranslateMessage(&msg); DispatchMessageW(&msg); }
     return 0;
