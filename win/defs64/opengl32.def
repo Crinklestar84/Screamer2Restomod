@@ -1,0 +1,6 @@
+LIBRARY opengl32.dll
+EXPORTS
+wglCreateContext
+wglGetProcAddress
+wglMakeCurrent
+wglDeleteContext

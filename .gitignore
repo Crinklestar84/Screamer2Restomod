@@ -1,0 +1,32 @@
+# build output
+build_win64/
+*.o
+*.log
+# generated from the user's game exe by tools/s2rc.c: never commit
+src/rc_gen.c
+# never in this repository: hand ports / lifted code derived from the game
+src/phys_c.c
+src/rc_lift_gen.c
+# game files and images: always the user's own copy
+*.exe
+*.EXE
+*.bin
+*.BIN
+*.cue
+*.CUE
+*.iso
+*.ISO
+*.img
+*.ccd
+*.mdf
+*.mds
+*.chd
+*.dat
+*.DAT
+*.RPL
+*.rpl
+S2/
+cd/
+# user files
+*.ini
+shot_*.bmp

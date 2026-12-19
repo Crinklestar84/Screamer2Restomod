@@ -1,0 +1,19 @@
+LIBRARY user32.dll
+EXPORTS
+AdjustWindowRect
+CreateWindowExA
+DefWindowProcA
+DispatchMessageA
+GetClientRect
+GetDC
+GetSystemMetrics
+LoadCursorA
+MessageBoxA
+PeekMessageA
+RegisterClassA
+SetWindowLongA
+SetWindowPos
+ShowCursor
+ShowWindow
+TranslateMessage
+SetWindowTextA

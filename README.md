@@ -1,0 +1,21 @@
+# Screamer 2 Native
+
+A native 64-bit Windows port of the 1996 racing game Screamer 2, made by static recompilation.
+
+**No game files are in this repository.** You need your own copy of the game:
+- your Screamer 2 CD image (BIN/CUE): game data and CD music;
+- `S2_3DFX.EXE` from the official 3Dfx update.
+
+The recompiler (`tools/s2rc.c`) translates your `S2_3DFX.EXE` into C (`src/rc_gen.c`, generated on your PC, never
+committed). The host runtime in `src/` runs it: DOS / DPMI services, Glide calls drawn with Direct3D 12, sound,
+CD audio from the image, keyboard and XInput controllers.
+
+## Build (developers)
+Needs LLVM for Windows (clang, lld-link) and the Windows SDK (dxc for the shaders).
+
+    build.cmd path\to\S2_3DFX.EXE
+
+Output: `build_win64\S2N.exe`. An installer for players is planned.
+
+## Status
+Work in progress.
