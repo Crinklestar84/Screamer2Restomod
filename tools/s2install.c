@@ -205,24 +205,39 @@ static void run(const char *cmd, const char *what)
     if (code) die("%s failed (exit code %lu)", what, code);
 }
 
-int main(int argc, char **argv)
+/* opens the CD image (cue sheet or ISO), checks the volume name, returns the number of music tracks; pvd = volume descriptor */
+static int open_cd(const char *img, uint8_t *pvd)
 {
-    if (argc != 5) { printf("usage: s2install <image.cue | image.iso> <install folder> <S2_3DFX.EXE> <kit folder>\n"); return 2; }
-    const char *img = argv[1], *exe = argv[3], *kit = argv[4]; char dest[MAX_PATH];
-    if (!GetFullPathNameA(argv[2], MAX_PATH, dest, NULL)) die("bad install folder");
     size_t il = strlen(img);
-
-    step(1, "Checking the CD image and S2_3DFX.EXE");
-    { char h[41]; sha1_file(exe, h); if (strcmp(h, EXE_SHA1)) die("%s is not the expected S2_3DFX.EXE (3Dfx update)", exe); }
     if (il > 4 && !_stricmp(img + il - 4, ".iso")) { nfiles = 1; snprintf(files[0], MAX_PATH, "%s", img); ntrk = 1; memset(trk, 0, sizeof trk[0]); trk[0].number = 1; trk[0].mode2048 = 1; }
     else read_cue(img);
     data_f = fopen(files[trk[0].fileidx], "rb"); if (!data_f) die("cannot open %s", files[trk[0].fileidx]);
     data_2048 = trk[0].mode2048;
-    uint8_t pvd[2048]; read_sec(trk[0].index1 + 16, pvd);
+    read_sec(trk[0].index1 + 16, pvd);
     if (memcmp(pvd + 1, "CD001", 5)) die("this is not a CD-ROM image (no ISO 9660 volume)");
     char vol[33] = { 0 }; memcpy(vol, pvd + 40, 32); for (int k = 31; k >= 0 && vol[k] == ' '; k--) vol[k] = 0;
     if (strcmp(vol, "SCREAM2")) die("this CD is \"%s\", not Screamer 2 (SCREAM2)", vol);
     int naudio = 0; for (int i = 0; i < ntrk; i++) naudio += trk[i].audio;
+    return naudio;
+}
+static void check_exe(const char *exe)
+{
+    char h[41]; sha1_file(exe, h); if (strcmp(h, EXE_SHA1)) die("%s is not the expected S2_3DFX.EXE (3Dfx update)", exe);
+}
+
+int main(int argc, char **argv)
+{
+    /* quick checks for the launcher: --check-cd <image> prints "OK <music tracks>", --check-exe <file> prints "OK" */
+    if (argc == 3 && !strcmp(argv[1], "--check-cd")) { uint8_t pvd[2048]; int n = open_cd(argv[2], pvd); printf("OK %d\n", n); return 0; }
+    if (argc == 3 && !strcmp(argv[1], "--check-exe")) { check_exe(argv[2]); printf("OK\n"); return 0; }
+    if (argc != 5) { printf("usage: s2install <image.cue | image.iso> <install folder> <S2_3DFX.EXE> <kit folder>\n"
+                            "       s2install --check-cd <image>   |   s2install --check-exe <S2_3DFX.EXE>\n"); return 2; }
+    const char *img = argv[1], *exe = argv[3], *kit = argv[4]; char dest[MAX_PATH];
+    if (!GetFullPathNameA(argv[2], MAX_PATH, dest, NULL)) die("bad install folder");
+
+    step(1, "Checking the CD image and S2_3DFX.EXE");
+    check_exe(exe);
+    uint8_t pvd[2048]; int naudio = open_cd(img, pvd);
     printf("CD: Screamer 2, %d music tracks\n", naudio);
 
     step(2, "Copying the game files");

@@ -33,3 +33,7 @@ Screamer 2 and its files belong to their owners; they are not in this repository
 It checks the CD (volume SCREAM2) and the exe (SHA-1) before writing anything, copies the game files from the CD
 as the original installer did, writes the original default settings, translates the exe to C and builds
 `S2Restomod.exe` (about one minute). A .cue image keeps the CD music; an .iso has none.
+
+## For players
+`kit\Screamer2Restomod.exe`: choose your CD image (a green tick shows it is the Screamer 2 CD), press INSTALL, then
+PLAY. It installs into `%LOCALAPPDATA%\Screamer2Restomod`; the Uninstall button removes that folder.
