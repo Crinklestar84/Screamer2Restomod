@@ -1,18 +1,13 @@
 @echo off
-rem Builds Screamer 2 Restomod (build_win64\S2N.exe) from this source tree and YOUR copy of S2_3DFX.EXE.
-rem   build.cmd path\to\S2_3DFX.EXE
-rem Step 1 builds the recompiler tools\s2rc.c and translates the game exe into src\rc_gen.c (never commit it).
-rem Step 2 compiles the host runtime with it (LLVM clang + lld-link, -nostdinc with win\include, msvcrt.dll;
+rem Builds Screamer 2 Restomod (build_win64\S2N.exe) from this source tree; nothing else is needed.
+rem The converted code of the 3Dfx program is in src\rc_gen0.c .. rc_gen8.c and its data in src\s2_3dfx_data.c. To make them again
+rem (after a change in tools\s2rc.c):   s2rc.exe S2_3DFX.EXE src\rc_gen.c --split
+rem Compiles the host runtime with it (LLVM clang + lld-link, -nostdinc with win\include, msvcrt.dll;
 rem x64 import libraries in win\defs64) and the Direct3D 12 backend (shaders by dxc from the Windows SDK).
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
 if exist "%ProgramFiles%\LLVM\bin\lld-link.exe" set "PATH=%ProgramFiles%\LLVM\bin;%PATH%"
-if "%~1"=="" ( echo usage: build.cmd path\to\S2_3DFX.EXE & exit /b 1 )
-if not exist "%~1" ( echo %~1 not found & exit /b 1 )
 if not exist build_win64 mkdir build_win64
-echo   tools\s2rc.c
-clang -O2 -DS2RC_NO_LLVM -D_CRT_SECURE_NO_WARNINGS tools\s2rc.c -o build_win64\s2rc.exe || exit /b 1
-build_win64\s2rc.exe "%~1" src\rc_gen.c || exit /b 1
 for /f "delims=" %%i in ('clang -print-resource-dir') do set "R=%%i\include"
 if exist build_win64\objs.rsp del build_win64\objs.rsp
 set "W=-Wno-everything -Wpointer-to-int-cast -Wint-to-pointer-cast -Wint-conversion"

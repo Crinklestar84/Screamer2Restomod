@@ -111,6 +111,8 @@ static int bound_rt = -1; static ID3D12PipelineState *bound_pso; static int boun
 
 static RVertex batch[16384]; static int nbatch, batch_line; static RState batch_st; static int batch_valid;
 static int sky_log_left;   /* SK1 probe (env S2SKYPROBE): triangles still to log this frame */
+static int tex_valid(int t);
+static unsigned dxr_frame_no, lfb_frame_written;   /* menus: the LFB (background picture) written in the last frames */
 static int batch_mask, cur_mask, rt_seen3d;     /* DXR mask code (5 car body, 4 native world, 3 game 3D with the reflective texture, 2 game 3D, 1 background, 0 HUD) of the batch / next draws; 3D drawn this frame */
 extern int nr3_submitting;                       /* nrcam.c sets it while it draws the native world */
 static int rt_mrt; static ID3D12Resource *rt_mask;   /* DXR mode 3: game pipelines also write the mask (render target 1) */
@@ -531,7 +533,7 @@ static int dxr_init(void)
         ID3D12Device_CreateUnorderedAccessView(dev, rt_out, NULL, &u, cpu_at(srv_cpu0, srv_inc, SLOT_RTOUT_UAV));
         make_srv(rt_out, DXGI_FORMAT_R8G8B8A8_UNORM, SLOT_RTOUT_SRV); }
     {   D3D12_DESCRIPTOR_RANGE r_uav = { D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 1, 0 };
-        D3D12_DESCRIPTOR_RANGE r_tex = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, MAXTEX, 0, 2, 0 };    /* all game textures: srv heap slots 0.. */
+        D3D12_DESCRIPTOR_RANGE r_tex = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, MAXTEX + 2, 0, 2, 0 };    /* all game textures: srv heap slots 0.., + the dummy and the LFB (menus: the background the cars' reflections see) */
         D3D12_DESCRIPTOR_RANGE r_frame = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 3, 1, 0 }, r_mask = { D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 4, 1, 0 };
         D3D12_ROOT_PARAMETER p[13]; memset(p, 0, sizeof p);
         p[12].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[12].Descriptor.ShaderRegister = 8; p[12].Descriptor.RegisterSpace = 1;   /* NC5 smoothed car normals */
@@ -845,6 +847,7 @@ static void dxr_smooth_cars(void)
 /* end of the game frame (before the buffer flip): build BLAS + TLAS, debug view */
 static void dxr_frame(void)
 {
+    dxr_frame_no++;
     if (!dxr_ok) return;
     static int nframes, max_tri; static double sum_tri, sum_masked;
     dxr_smooth_cars();   /* NC5: before the counts are reset and the materials copied (it sets RtMat.nrm) */
@@ -887,7 +890,10 @@ static void dxr_frame(void)
         id[0].Transform[0][0] = id[0].Transform[1][1] = id[0].Transform[2][2] = 1.0f; id[0].InstanceID = (UINT)n0; id[0].InstanceMask = 1;
         id[0].AccelerationStructure = ID3D12Resource_GetGPUVirtualAddress(blas);
         float A[12]; int nr_static_xform(float A[12]);
-        if (st_ok && nr_static_xform(A)) {
+        int a_ok = st_ok && nr_static_xform(A);
+        if (a_ok) for (int i = 0; i < 12; i++) if (!(A[i] > -1e7f && A[i] < 1e7f)) a_ok = 0;   /* NaN / huge: no static instance */
+        { static int lg; if (a_ok && st_n0 + st_n1 < 20000 && lg < 3) { lg++; LOG("dxr: static xform %g %g %g %g / %g %g %g %g / %g %g %g %g", A[0], A[1], A[2], A[3], A[4], A[5], A[6], A[7], A[8], A[9], A[10], A[11]); } }
+        if (a_ok) {
             for (int r = 0; r < 3; r++) for (int c = 0; c < 4; c++) id[1].Transform[r][c] = A[4 * r + c];
             id[1].InstanceID = (UINT)st_n0; id[1].InstanceMask = 2; id[1].Flags = D3D12_RAYTRACING_INSTANCE_FLAG_TRIANGLE_CULL_DISABLE;
             id[1].AccelerationStructure = ID3D12Resource_GetGPUVirtualAddress(st_blas); ninst = 2;
@@ -931,7 +937,14 @@ static void dxr_frame(void)
           if (soft[0] < 0) { const char *e = getenv("S2SUNSIZE"); soft[0] = e ? (float)atof(e) : 0.04f; e = getenv("S2SHADOWRAYS"); int nr = e ? atoi(e) : 8; soft[1] = (float)(nr < 1 ? 1 : nr > 32 ? 32 : nr); LOG("shadows: soft edges, sun radius %.3f (S2SUNSIZE), %d rays (S2SHADOWRAYS)", soft[0], (int)soft[1]); }
           soft[2] = st_ok ? 1.0f : 0.0f;   /* SK4b: the static world is in the scene (rsoft.z) */
           ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(cl, 3, 4, soft, 20); }   /* + sun (shadows) */
-        { float sky[12]; int nr_sky_dxr(float o[12]); nr_sky_dxr(sky); ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(cl, 3, 12, sky, 24); }   /* SK3: the dome's mapping for misses, sky light (nrcam.c) */
+        { float sky[12]; int nr_sky_dxr(float o[12]); nr_sky_dxr(sky);
+          uint32_t st_; memcpy(&st_, &sky[5], 4);
+          if (sky[7] == 1 && st_ == 0xfffffffdu) { }   /* G1 garage: plain colour */
+          else if (sky[7] == 1 && st_ == 0xfffffffeu) {   /* nrcam.c: menu, background = the LFB picture */
+              if (dxr_frame_no - lfb_frame_written >= 4) sky[7] = 0; }
+          else if (sky[7] == 1 && !tex_valid((int)st_)) sky[7] = 0;   /* the texture was destroyed since nrcam.c picked it (menu screen change): its slot points at a freed resource (GPU hang 887a0006, user 2026-12-20) */   /* the shader reads the finished frame's background pixels (the LFB texture holds only the pixels written this frame) */
+          static int mlog; if (sky[4] > 50 && !mlog++) { uint32_t t2; memcpy(&t2, &sky[5], 4); LOG("sky: menu reflection picture slot %u (lfb %u frames ago, on %g)", t2, dxr_frame_no - lfb_frame_written, sky[7]); }
+          ID3D12GraphicsCommandList_SetComputeRoot32BitConstants(cl, 3, 12, sky, 24); }   /* SK3: the dome's mapping for misses, sky light (nrcam.c) */
         ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(cl, 4, mgpu);
         ID3D12GraphicsCommandList_SetComputeRootShaderResourceView(cl, 12, ngpu);   /* NC5 */
         {   /* NC5 car materials: sun highlight on the paint (env S2CARSPEC, default 0.8), chrome rims (S2CARCHROME, default 0.7), highlight
@@ -1151,7 +1164,7 @@ static int d3d_init(int w, int h)
 
     {   uint32_t white = 0xffffffffu;
         tex_upload(dummy_tex, RT_FORMAT, 4, 0, 0, 1, 1, &white, 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); }
-    barrier(lfb_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    barrier(lfb_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);   /* (also read by the ray pass in the menus) */
     {   float black[4] = { 0, 0, 0, 1 };
         for (int i = 0; i < 2; i++) ID3D12GraphicsCommandList_ClearRenderTargetView(cl, cpu_at(rtv0, rtv_inc, i), black, 0, NULL);
         ID3D12GraphicsCommandList_ClearDepthStencilView(cl, dsv0, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, NULL); }
@@ -1339,14 +1352,24 @@ static int d3d_tex_create(int w, int h, const uint32_t *argb)
     }
     return -1;
 }
+/* A destroyed texture may still be named by this frame's ray-tracing materials (captured with the triangles, traced
+ * at the swap, dxr_frame). It waits here until that pass is recorded, then joins the frame's dead list (released
+ * when the frame's work is done). Released earlier, by a mid-frame gpu_sync (LFB read, a big upload filling the
+ * ring), the trace read a freed texture: GPU hang 887a0006 leaving a time attack race (world change, 2026-12-21). */
+static ID3D12Resource *pend_dead[MAXTEX + 8]; static int pend_slot[MAXTEX + 8], npend;
+static void pend_to_frame(void)
+{
+    Frame *f = &frames[fi];
+    if (f->ndead + npend > MAXTEX) gpu_sync();   /* retires the frames' lists (not this one) */
+    for (int i = 0; i < npend; i++) { f->dead[f->ndead++] = pend_dead[i]; f->dead_slot[f->ndead_slot++] = pend_slot[i]; }
+    npend = 0;
+}
 static void d3d_tex_destroy(int h)
 {
     if (!tex_valid(h)) return;
     flush();
-    Frame *f = &frames[fi];
-    f->dead[f->ndead++] = tex[h]; f->dead_slot[f->ndead_slot++] = h;   /* the GPU may still use it */
+    pend_dead[npend] = tex[h]; pend_slot[npend++] = h;   /* the GPU may still use it, and this frame's trace too */
     tex[h] = NULL;
-    if (f->ndead >= MAXTEX) gpu_sync();
 }
 static void d3d_fog_table(const uint8_t t[64])
 {
@@ -1382,7 +1405,8 @@ static void d3d_lfb_write(int buffer, int x0, int y0, int w, int h, const uint32
     if (y0 + h > H) h = H - y0;
     if (w <= 0 || h <= 0) return;
     tex_upload(lfb_tex, RT_FORMAT, 4, x0, y0, w, h, argb, stride * 4,
-               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+               D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    lfb_frame_written = dxr_frame_no;
     RVertex q[6]; memset(q, 0, sizeof q);
     float X0 = (float)x0, Y0 = (float)y0, X1 = (float)(x0 + w), Y1 = (float)(y0 + h);
     float px[6] = { X0, X1, X0, X1, X1, X0 }, py[6] = { Y0, Y0, Y1, Y0, Y1, Y1 };
@@ -1507,7 +1531,7 @@ static void save_shot_px(const uint8_t *px, int rgba)
     int w = W * S, h = H * S;
     if (!px) return;
     HANDLE f = INVALID_HANDLE_VALUE;
-    for (int tries = 0; tries < 1000 && f == INVALID_HANDLE_VALUE; tries++) {     /* never overwrite an earlier screenshot */
+    for (int tries = 0; tries < 1000000 && f == INVALID_HANDLE_VALUE; tries++) {   /* was 1000: with 7900 files the first 7 F12 saved nothing */     /* never overwrite an earlier screenshot */
         sprintf(p, "%s\\shot_%03d.bmp", shot_dir, n++);
         f = CreateFileA(p, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
     }
@@ -1568,7 +1592,9 @@ static void d3d_swap(int interval)
     if (getenv("S2HALFALT")) { flush(); halftex ^= 1; }
     if (getenv("S2CRACKALT")) { static float keep = -1; if (keep < 0) keep = crack_px; crack_px = crack_px > 0 ? 0 : keep; }
     dxr_frame();
+    pend_to_frame();   /* the trace is recorded: textures destroyed this frame may now retire with it */
     p0_frame();
+    { extern volatile int shot_burst; if (shot_burst > 0) { shot_burst--; shot_request = 1; } }   /* remote "burst N": N frames in a row */
     if (shot_request) { shot_request = 0; save_shot(); }
     if (rt_mrt) { float zero[4] = { 0, 0, 0, 0 }; flush(); ID3D12GraphicsCommandList_ClearRenderTargetView(cl, cpu_at(rtv0, rtv_inc, 2 + NBACK), zero, 0, NULL); }
     rt_seen3d = 0;

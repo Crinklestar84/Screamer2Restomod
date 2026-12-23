@@ -26,6 +26,37 @@ int kbd_pending(void);
 
 static FILE *logf;
 static HANDLE game_thread;
+/* freeze watchdog, part 2 (2026-12-20): where the game thread is: its instruction pointer and the return addresses
+ * found on its stack, as offsets in this exe (look them up in a link map: lld-link /map) */
+WINIMP BOOL WINAPI ReadProcessMemory(HANDLE, const void *, void *, size_t, size_t *);
+WINIMP HANDLE WINAPI CreateFileMappingA(HANDLE, void *, DWORD, DWORD, DWORD, const char *);
+WINIMP BOOL WINAPI MoveFileExA(const char *, const char *, DWORD);
+WINIMP void *WINAPI MapViewOfFileEx(HANDLE, DWORD, DWORD, DWORD, size_t, void *);
+static void hang_ctx_dump(void)
+{
+    static int n; if (n++ >= 3 || !game_thread) return;
+    uintptr_t lo = (uintptr_t)GetModuleHandleA(NULL), nt = lo + *(uint32_t *)(lo + 0x3c);   /* PE: e_lfanew, SizeOfImage */
+    uintptr_t hi = lo + *(uint32_t *)(nt + 0x50);
+    if (SuspendThread(game_thread) == (DWORD)-1) return;
+    _Alignas(16) CONTEXT x; memset(&x, 0, sizeof x);
+#ifdef _WIN64
+    x.ContextFlags = 0x100003;   /* CONTEXT_AMD64 | CONTROL | INTEGER */
+#else
+    x.ContextFlags = CONTEXT_FULL;
+#endif
+    if (GetThreadContext(game_thread, &x)) {
+#ifdef _WIN64
+        uintptr_t ip = x.Rip, sp = x.Rsp;
+#else
+        uintptr_t ip = x.Eip, sp = x.Esp;
+#endif
+        char b[900]; int o = 0;
+        for (int i = 0; i < 1024 && o < 860; i++) { uintptr_t v; if (!ReadProcessMemory(GetCurrentProcess(), (void *)(sp + i * sizeof v), &v, sizeof v, NULL)) break;
+            if (v > lo + 0x1000 && v < hi) o += snprintf(b + o, sizeof b - (size_t)o, " %llx", (unsigned long long)(v - lo)); }
+        LOG("watchdog: game thread at exe+%llx, stack return candidates:%s", (unsigned long long)(ip - lo), b);
+    }
+    ResumeThread(game_thread);
+}
 static CRITICAL_SECTION irq_lock;
 static volatile LONG in_veh, in_host;
 static volatile int in_irq, vif = 1, step_state;
@@ -122,9 +153,20 @@ static LRESULT CALLBACK wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
     case WM_CLOSE: case WM_DESTROY: host_exit(0); return 0;
     case WM_SYSKEYDOWN:
         if (w == 0x0d && (l & (1 << 29))) { toggle_fullscreen(); return 0; }   /* Alt+Enter */
+        if (w == 0x79 && host_ctrl && !portmenu_open) {   /* Ctrl + F10 (F10 comes as a system key): native world texture edges CLAMP / WRAP (A/B) */
+            extern int nr3_clamp; void port_toast(const char *); nr3_clamp = nr3_clamp > 0 ? 0 : 1;
+            port_toast(nr3_clamp ? "Textures : bords nets (CLAMP)" : "Textures : comme le jeu (WRAP)"); LOG("Ctrl+F10: native world texture clamp %d", nr3_clamp); return 0;
+        }
         push_key(w, l, 0); return 0;
     case WM_KEYDOWN: { static int nk; if (nk < 80 && (w >= 0x70 || nk < 30)) { nk++; LOG("key: down vk %02x (F12 = 7b)", (unsigned)w); } }   /* test: F12 not reaching the game (user 2026-12-09) */
         if (w == 0x10) host_shift = 1; if (w == 0x11) host_ctrl = 1;
+        if (host_ctrl && !portmenu_open && w == 0x79) {   /* Ctrl + F10: native world texture edges CLAMP (no lines) / WRAP as the game (A/B) */
+            extern int nr3_clamp; void port_toast(const char *); nr3_clamp = nr3_clamp > 0 ? 0 : 1;
+            port_toast(nr3_clamp ? "Textures : bords nets (CLAMP)" : "Textures : comme le jeu (WRAP)"); LOG("Ctrl+F10: native world texture clamp %d", nr3_clamp); return 0;
+        }
+        if (host_ctrl && !portmenu_open && w == 0x78) {   /* Ctrl + F9: retromod physics mode (phys_c retromod_cycle) */
+            const char *retromod_cycle(void); void port_toast(const char *); port_toast(retromod_cycle()); return 0;
+        }
         if (host_ctrl && !portmenu_open) {   /* Ctrl + Home / End, Page Up / Page Down, Insert / Delete, F7 / F8, Backspace: per-track settings (nrcam.c track_tune_key) */
             int k = w == 0x24 ? 0 : w == 0x23 ? 1 : w == 0x22 ? 2 : w == 0x21 ? 3 : w == 0x2d ? 4 : w == 0x2e ? 5 : w == 0x76 ? 6 : w == 0x77 ? 7 : w == 0x08 ? 8 : -1;
             if (k >= 0) { void track_tune_key(int); track_tune_key(k); return 0; }
@@ -335,13 +377,18 @@ static LONG WINAPI crash_log(EXCEPTION_POINTERS *ep)
         static int on = -1, fixes;
         if (on < 0) { const char *e = getenv("S2GUESTFAULT"); on = !(e && *e == '0'); }
         uint64_t a = ep->ExceptionRecord->ExceptionInformation[1];
-        if (on && fixes < 64 && a >= GUEST_BASE + 0x10000u && a < GUEST_BASE + 0x100000000ull) {
-            uint64_t b = a & ~0xffffull;
-            void *r = VirtualAlloc((void *)(uintptr_t)b, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-            if (!r) r = VirtualAlloc((void *)(uintptr_t)(a & ~0xfffull), 0x1000, MEM_COMMIT, PAGE_READWRITE);
+        static HANDLE zsec; static long views;
+        if (on && a >= GUEST_BASE + 0x10000u && a < GUEST_BASE + 0x100010000ull) {   /* (+ 64 KB: a 32-bit address near 4 GB plus an offset) */
+            uint64_t b = a & ~0xffffull; void *r = NULL;
+            /* as under DOS/4GW (no fault, ever): every such 64 KB block is a view of one shared zeroed section, so a car that
+             * blew up and keeps reading garbage each frame costs no memory (2026-12-21: the 64-block limit crashed races) */
+            if (!zsec) zsec = CreateFileMappingA((HANDLE)(intptr_t)-1, NULL, PAGE_READWRITE, 0, 0x10000, NULL);
+            if (zsec) { r = MapViewOfFileEx(zsec, 2 /* FILE_MAP_WRITE */, 0, 0, 0x10000, (void *)(uintptr_t)b); if (r) views++; }
+            if (!r && fixes < 64) r = VirtualAlloc((void *)(uintptr_t)b, 0x10000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            if (!r && fixes < 64) r = VirtualAlloc((void *)(uintptr_t)(a & ~0xfffull), 0x1000, MEM_COMMIT, PAGE_READWRITE);
             if (r) {
                 fixes++;
-                LOG("guest fault: %s of unallocated guest address %08x (rip %016llx): zeroed memory given (%d so far); "
+                if (fixes <= 64 || !(fixes & (fixes - 1))) LOG("guest fault: %s of unallocated guest address %08x (rip %016llx): zeroed memory given (%d so far); "
                     "the game read a garbage pointer", ep->ExceptionRecord->ExceptionInformation[0] ? "write" : "read",
                     (unsigned)(a - GUEST_BASE), (unsigned long long)ep->ContextRecord->Rip, fixes);
                 if (fixes == 1) { void aiexp_crash_dump(void); aiexp_crash_dump(); }
@@ -605,7 +652,7 @@ void nx_report(void) { }
 /* ------------------------------------------------------------ remote control
  * <exe>.cmd (e.g. S2N.cmd) is polled twice a second; one command per line:
  *   quit | key <scancode-hex> [hold-ms] | shot */
-volatile int shot_request;
+volatile int shot_request, shot_burst;
 char shot_dir[MAX_PATH];
 static char cmd_path[MAX_PATH + 16];
 static struct { uint8_t sc; uint32_t release_at; } held[8];
@@ -733,6 +780,9 @@ static void poll_commands(void)
         if (!strncmp(line, "fps ", 4)) { extern volatile int fps_request; fps_request = atoi(line + 4); LOG("remote: fps %d", fps_request); }
         else if (!strncmp(line, "quit", 4)) { LOG("remote: quit"); fclose(f); DeleteFileA(cmd_path); host_exit(0); }
         else if (!strncmp(line, "shot", 4)) shot_request = 1;
+        else if (!strncmp(line, "clamp", 5)) { extern int nr3_clamp; nr3_clamp = nr3_clamp > 0 ? 0 : 1; LOG("remote: native world texture clamp %d", nr3_clamp); }   /* test A/B */
+        else if (!strncmp(line, "cycle", 5)) { extern const char *retromod_cycle(void); extern void port_toast(const char *); port_toast(retromod_cycle()); }   /* test: Ctrl+F9 */
+        else if (!strncmp(line, "burst ", 6)) shot_burst = atoi(line + 6);
         else if (!strncmp(line, "world", 5)) { extern volatile int world_dump_request; world_dump_request = 1; LOG("remote: world dump"); }
         else if (!strncmp(line, "nr2", 3)) { extern volatile int nr2_request; nr2_request = 1; LOG("remote: nr2 camera probe"); }
         else if (!strncmp(line, "nr3", 3)) { extern volatile int nr3_toggle; nr3_toggle = 1; LOG("remote: nr3 toggle"); }
@@ -807,7 +857,7 @@ static DWORD WINAPI timer_thread(LPVOID unused)
                 (uint32_t)((veh_count - prev_veh_total) / dt), irq_depth);
             { void p0_mem_scan(void); p0_mem_scan(); }   /* PS1 project P0 (S2P0=1) */
             { static int still, dumped; void rc_lift_watch_dump(void);   /* freeze watchdog: two silent periods in a row */
-              if (cur.frames == prev.frames) { if (++still == 2 && !dumped) { dumped = 1; rc_lift_watch_dump(); } } else { still = 0; dumped = 0; } }
+              if (cur.frames == prev.frames) { if (++still == 2 && !dumped) { dumped = 1; rc_lift_watch_dump(); hang_ctx_dump(); } } else { still = 0; dumped = 0; } }
             { extern volatile uint32_t rc_dt_dropped; static uint32_t pd; uint32_t d = rc_dt_dropped - pd; pd = rc_dt_dropped; if (d) LOG("perf: %u late timer ticks held back in %.1f s (frame dt cap, S2DTCAP)", d, dt); }
             { char b[400]; int o = 0; for (int i = 0; i < 256 && o < 380; i++) { uint32_t d = cur.int21_ah[i] - prev.int21_ah[i]; if (d > 50) o += snprintf(b + o, 400 - o, " %02x:%u", i, (uint32_t)(d / dt)); } if (o) LOG("perf: int21 AH/s%s", b); }
             { char b[400]; int o = 0; for (int i = 0; i < 1024 && o < 380; i++) { uint32_t d = cur.ports[i] - prev.ports[i]; if (d > 50) o += snprintf(b + o, 400 - o, " %03x:%u", i, (uint32_t)(d / dt)); } if (o) LOG("perf: ports/s%s", b); }
@@ -996,17 +1046,33 @@ void __stdcall s2_start(void)
     { char *bs = strrchr(root_dir, '\\'); if (bs) *bs = 0; }
     char logpath[MAX_PATH + 16]; snprintf(logpath, sizeof logpath, "%s", exe);
     { char *dot = strrchr(logpath, '.'); if (dot) strcpy(dot, ".log"); else strcat(logpath, ".log"); }
+    {   /* the last session's log kept as <exe>.prev.log (a crash log is no longer lost when the game is started again) */
+        char prev[MAX_PATH + 32]; snprintf(prev, sizeof prev, "%s", logpath); char *dot = strrchr(prev, '.'); if (dot) strcpy(dot, ".prev.log");
+        MoveFileExA(logpath, prev, 1 /* MOVEFILE_REPLACE_EXISTING */);
+    }
     logf = fopen(logpath, "w");
     snprintf(cmd_path, sizeof cmd_path, "%s", logpath); { char *dot = strrchr(cmd_path, '.'); if (dot) strcpy(dot, ".cmd"); }
     {   /* optional S2N.ini: fps=NN */
         char ini[MAX_PATH + 16]; snprintf(ini, sizeof ini, "%s", logpath); char *dot = strrchr(ini, '.'); if (dot) strcpy(dot, ".ini");
         FILE *f = fopen(ini, "r");
+        int physics = -1;   /* physics=modern | 1996 | original (0 1 2): defaults for the env switches below */
         if (f) { static char l[8192]; while (fgets(l, sizeof l, f)) if (!strncasecmp(l, "fps=", 4)) { extern volatile int fps_request; fps_request = atoi(l + 4); }
+                else if (!strncasecmp(l, "physics=", 8)) { const char *v = l + 8; physics = !strncasecmp(v, "mod", 3) ? 0 : !strncasecmp(v, "1996", 4) ? 1 : !strncasecmp(v, "orig", 4) ? 2 : -1; }
                 else if (!strncasecmp(l, "env ", 4)) { char *e = l + 4; e[strcspn(e, "\r\n")] = 0; { char *d = malloc(strlen(e) + 1); strcpy(d, e); _putenv(d); } LOG("ini: env %s", e); }
                 else if (!strncasecmp(l, "renderer=", 9)) host_renderer = !strncasecmp(l + 9, "d3d12", 5) || !strncasecmp(l + 9, "dx12", 4);
                 else if (!strncasecmp(l, "interp=", 7)) { extern int simstate_off; simstate_off = atoi(l + 7) == 0; port_cfg.interp = atoi(l + 7) != 0; }
                 else ini_setting(l);
                 fclose(f); }
+        /* physics: modern = free step from the real clock + exact positions + AI at 25 decisions / s (S2FREEDT=1,
+         * S2AIHZ=25); 1996 = the original code at 25 fps (S2TICKS=4, as the game ran on 1996 PCs); original = 50 fps.
+         * Each needs the C port of the physics (S2LIFT=1, where it exists); an env line of the ini wins. Ctrl+F9 cycles. */
+        if (physics >= 0) {
+            static const char *on[3][3] = { { "S2LIFT=1", "S2FREEDT=1", "S2AIHZ=25" }, { "S2LIFT=1", "S2TICKS=4", NULL }, { "S2LIFT=1", NULL, NULL } };
+            for (int i = 0; i < 3 && on[physics][i]; i++) {
+                char k[32]; snprintf(k, sizeof k, "%s", on[physics][i]); *strchr(k, '=') = 0;
+                if (!getenv(k)) { _putenv((char *)on[physics][i]); LOG("ini: physics -> env %s", on[physics][i]); }
+            }
+        }
         { extern volatile int fps_request; if (fps_request) port_cfg.fps = fps_request; }
         snprintf(ini_path, sizeof ini_path, "%s", ini);
         if (getenv("S2D3D12")) host_renderer = atoi(getenv("S2D3D12")) != 0;
@@ -1041,12 +1107,25 @@ void __stdcall s2_start(void)
     if (strcmp(exe_name, "S2_3DFX.EXE")) LOG("game executable %s (S2EXE)", exe_name);
     char p[MAX_PATH + 64];
     snprintf(p, sizeof p, "%s\\%s", root_dir, game_exe);
+#ifdef _WIN64
+    snprintf(p, sizeof p, "%s\\S2\\CONFIG\\DEFCTRL.CFG", root_dir);   /* the program is built in; the game files are needed */
+    if (!file_exists(p)) fatal("The game files (S2 folder) were not found next to this program. Install the game with Screamer2Restomod.exe.");
+#else
     if (!file_exists(p)) fatal("S2\\S2_3DFX.EXE not found. Place S2N.exe in the game folder (next to S2\\ and cd\\).");
+#endif
     strcpy(rt.cwd, "\\S2"); rt.cur_drive = 2;
     rt.trace = getenv("S2TRACE") ? atoi(getenv("S2TRACE")) : 0;
 
     snprintf(p, sizeof p, "%s\\cd\\SCREAM2.cue", root_dir);
     if (!file_exists(p) || cdrom_open(p)) LOG("warning: CD image not available (%s)", p);
+    { int cdrom_alt_open(int, const char *); const char *e = getenv("S2S1CD");   /* the Screamer 1 / Screamer Rally discs: music of their tracks */
+      if (e) snprintf(p, sizeof p, "%s", e); else { snprintf(p, sizeof p, "%s\\cd\\SCREAM1.cue", root_dir);   /* put there by the installer (s2install --add S1) */
+          if (!file_exists(p)) snprintf(p, sizeof p, "%s\\..\\Screamer\\cd\\Screamer.cue", root_dir); }
+      cdrom_alt_open(1, p);
+      e = getenv("S2SRCD");
+      if (e) snprintf(p, sizeof p, "%s", e); else { snprintf(p, sizeof p, "%s\\cd\\SRALLY.cue", root_dir);
+          if (!file_exists(p)) snprintf(p, sizeof p, "%s\\..\\Screamer Rally (1997)\\ScrmRal\\cd\\srally.cue", root_dir); }
+      cdrom_alt_open(2, p); }
 
     snprintf(p, sizeof p, "%s\\%s", root_dir, game_exe);
 #ifdef _WIN64

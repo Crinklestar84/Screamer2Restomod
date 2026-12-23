@@ -44,6 +44,7 @@ void world_dump(void);
 long world_tri_count(void);
 const float *world_tri_vertex(long i, int k);
 extern char shot_dir[];
+void world_tex_bmp(int, const char *, uint32_t *);
 extern uint32_t subpix_ok;
 
 volatile int nr2_request;
@@ -206,6 +207,8 @@ static void nr2_probe(void)
  * view the game drew last (83d68 publishes it once per view). Returns 0 if no camera.
  * The y centre 260 is the race / demo one (all 4 probes); menus may use another (step 8). */
 float nr_fm_draw[9]; int nr_fm_ok;   /* the camera matrix of the frame being drawn (nr_view): the ray-traced sun / sky vectors use it, not 0x83e50 at the swap, which may already hold the next view */
+static int nr3_ready;   /* (defined below) */
+static int nr3_menu_world;
 int nr_view(float m[16])
 {
     NrCam c;
@@ -217,10 +220,19 @@ int nr_view(float m[16])
         for (int j = 0; j < 3; j++) { V[i][j] = c.fm[3 * j + i]; t -= V[i][j] * c.fpos[j]; }
         V[i][3] = t;
     }
+    /* screen centre: the race's 319 / 260; in the menus (no world) the one measured from the game's projected vertices
+     * (glide.c, last frame: car selection ~200) */
+    double cx = 319.0, cy = 260.0;
+    { extern double glide_centre_x, glide_centre_y; extern long glide_centre_n;
+      static double mcx = 319.0, mcy = 260.0; static int mok;   /* a menu room keeps the last measured centre (frames without a measure) */
+      if ((!nr3_ready || nr3_menu_world) && glide_centre_n) { mok = 1; mcx = (double)(long)(glide_centre_x + 1.0); mcy = (double)(long)(glide_centre_y + 1.0); }
+      if (!nr3_ready) mok = mok && glide_centre_n;
+      if ((!nr3_ready || nr3_menu_world) && mok) {   /* (menu rooms drawn natively too: user 2026-12-20 "pas aux mêmes positions") */ cx = mcx; cy = mcy;   /* + 0.5: the logged screen coordinates are truncated (mean bias -0.5) */
+          static double lcy = -1; if (cy != lcy) { lcy = cy; LOG("nr_view: menu screen centre %.0f %.0f (measured from %ld vertices)", cx, cy, glide_centre_n); } } }
     for (int j = 0; j < 4; j++) {
         double w = (j == 3 ? 128.0 : 0.0) - V[2][j];
-        m[0 + j] = (float)(319.0 * w - 256.0 * V[0][j]);
-        m[4 + j] = (float)(1.2 * (260.0 * w - 256.0 * V[1][j]));
+        m[0 + j] = (float)(cx * w - 256.0 * V[0][j]);
+        m[4 + j] = (float)(1.2 * (cy * w - 256.0 * V[1][j]));
         m[8 + j] = (float)w;
         m[12 + j] = (float)w;
     }
@@ -395,6 +407,12 @@ float glide_fog_at(float w);
 
 int nr3_on; volatile int nr3_toggle;   /* remote "nr3": native world on / off (with env S2NR3=1) */
 int nr3_bias = 200;   /* env S2NR3BIAS: the game's kept 3D triangles pass the depth test up to this many units behind the native world (tyres, shadows, smoke touch the road) */
+static int nr3_garage, garage_seen, mw_seen_cur, mw_seen_prev;   /* menu world: the game drew its scenery this / last frame */
+#define NR3_WORLD_SHOWN (!nr3_menu_world || mw_seen_cur || mw_seen_prev)   /* a menu world only on the screens that show it (user 2026-12-20: the garage over the league map) */
+static uint8_t pl_model[8192]; static void car_preload_queue(uint32_t mi); static void menu_cars_preload(void);
+static int hd_defer_on(void); static void hd_queue_add(int id, int keyed); static void hd_queue_step(void);   /* car textures loaded ahead in the menus */   /* G1 menu scene (see nr3_scene_build) */
+static uint32_t scene_obj[512], gframe_obj[256]; static int scene_n, scene_dirty, gframe_n, scene_wait;   /* G1 */
+static void nr3_static_frame(const float M[16]);
 static int nr3_env = -1, nr3_ready, nr3_wait, nr3_cur_world, nr3_drawn, nr3_native, front_sign = 1;
 static int nr3_cur_car;   /* the object being drawn is not part of the track (a car) */
 int nr3_tri_car;          /* the triangle being submitted is an opaque car triangle (render_d3d12.c: DXR mask, car body reflections) */
@@ -411,9 +429,18 @@ int nc3_glass_dark;        /* glass mode 3 (dark opaque): stronger reflection (s
 int nc3_glass_rt;          /* car glass mode 2 on: the reflection shader treats glass as clear (no darkness test, no tint) */
 static uint32_t nr3_tab, nr3_mtab;
 static RState tmpl[2]; static int have_tmpl[2];
+static uint32_t nc3_menu_obj;   /* the menu car being drawn natively (no world loaded) */
+/* menus: the background picture (the texture covering the most screen in a frame: a 2D picture, or a far full-screen 3D quad)
+ * is the sky that the cars' reflected rays see (user 2026-12-20). Counted per frame in nr3_tri, picked in nr_sky_dxr. */
+static int menu_bg_tex = -1, menu_bg_cand[32]; static double menu_bg_area[32]; static int menu_bg_n, menu_bg_seen3d;
 static double csum[2][3]; static long cn[2]; static float ccol[2][3] = { { 255, 255, 255 }, { 255, 255, 255 } };
 static float maxw_prev, maxw_cur, far_env = -1;
 static int nmat3, *mat_tex, *mat_type; static uint32_t *mat_key;
+/* texture edge lines (user 2026-12-20): the world textures are small (16..256 texels) and every polygon's uv stays in
+ * 0..1 (England: 0 of 34979 outside; the designers inset by 2/256 only, 1/8 texel on a 16-texel texture), but the
+ * game's state samples with WRAP: bilinear blends the opposite edge in along every seam. A material whose triangles
+ * all stay inside its texture is drawn with CLAMP (env S2NR3CLAMP=0: as the game). */
+static uint8_t *mat_inside; int nr3_clamp = -1;   /* remote "clamp" toggles it (host_win32.c) */
 static int tex_handle[0xc00];
 static long ntri3, *order; static float (*tnorm)[3];
 static uint32_t (*rng)[2]; static int nrng;
@@ -536,7 +563,7 @@ int car_mesh(uint32_t o, CarTri *out, int max, const float cam[3], int ordmode, 
 #ifndef NR_NEAR
 #define NR_NEAR 64.0f
 #endif
-static void nr3_draw_world(void);
+static void nr3_draw_world(void); static void menu_obj_probe(void);
 static void sky_dome(const float M[16], const NrCam *c);
 static void sky_frame_reset(void);
 static int nc3_env = -1, nc3_on, nc3_drop, nc3_glass_kept, nc3_glassmode, nc3_dbg; volatile int nc3_toggle, nc3_ab, nc3_glass_next;
@@ -568,11 +595,33 @@ extern int nr3_submitting;
  * original texels (bilinear, threshold): key texels get the exact key colour back, alpha 0. env S2CARHD=0 = off. */
 void sky_bmp_save(const char *fn, const uint32_t *px, int w, int h);
 uint32_t *sky_bmp_load(const char *fn, int *ow, int *oh);
-static int nc3_hd_handle[0xc00]; static uint8_t nc3_hd_tried[0xc00];
+static int nc3_hd_handle[0xc00]; static uint8_t nc3_hd_tried[0xc00]; static uint64_t nc3_hd_us, nc3_tex_us, nc3_mesh_us, nc3_hd_us_last, nc3_hd_alpha_us, nc3_hd_create_us; static long nc3_tex_calls, nc3_hd_looks;
+/* A car picture with the brake lights on is the plain picture with other lamps, lit by the game itself: car_hd\lit.txt (lines
+ * "<lit id> <plain id>", written by the installer) names the pairs. Its HD version = the HD plain picture + the difference between
+ * the two small pictures (smooth). NULL when the pair is not listed or the plain picture was not seen yet. */
+static uint32_t *hd_lit(uint32_t hs, const uint8_t *px, int w, int h, int *W, int *H)
+{
+    static struct { uint32_t lit, off; } t[128]; static int n = -1; uint32_t off = 0;
+    if (n < 0) { n = 0; FILE *f = fopen("car_hd/lit.txt", "r"); if (f) { char ln[64]; unsigned a, b; while (n < 128 && fgets(ln, sizeof ln, f)) if (sscanf(ln, "%x %x", &a, &b) == 2) { t[n].lit = a; t[n].off = b; n++; } fclose(f); } }
+    for (int i = 0; i < n; i++) if (t[i].lit == hs) off = t[i].off;
+    if (!off) return NULL;
+    char fn[64]; int sw, sh; snprintf(fn, sizeof fn, "car_src/%08x.bmp", off); uint32_t *s = sky_bmp_load(fn, &sw, &sh); if (!s) return NULL;
+    snprintf(fn, sizeof fn, "car_hd/%08x.bmp", off); uint32_t *hd = sw == w && sh == h ? sky_bmp_load(fn, W, H) : NULL;
+    if (hd) for (int Y = 0; Y < *H; Y++) for (int X = 0; X < *W; X++) {
+        float fx = (X + 0.5f) * w / *W - 0.5f, fy = (Y + 0.5f) * h / *H - 0.5f; int x0 = (int)(fx + 1) - 1, y0 = (int)(fy + 1) - 1; float tx = fx - x0, ty = fy - y0, d[3] = { 0, 0, 0 };
+        for (int j = 0; j < 2; j++) for (int i = 0; i < 2; i++) { int xx = x0 + i < 0 ? 0 : x0 + i >= w ? w - 1 : x0 + i, yy = y0 + j < 0 ? 0 : y0 + j >= h ? h - 1 : y0 + j, q = yy * w + xx;
+            if (px[4 * q + 3] < 128) continue;
+            float k = (i ? tx : 1 - tx) * (j ? ty : 1 - ty); for (int c = 0; c < 3; c++) d[c] += k * ((int)px[4 * q + c] - (int)(s[q] >> (16 - 8 * c) & 255)); }
+        uint32_t *o = &hd[(size_t)Y * *W + X], v = 0;
+        for (int c = 0; c < 3; c++) { int z = (int)((float)(*o >> (16 - 8 * c) & 255) + d[c] + 0.5f); v |= (uint32_t)(z < 0 ? 0 : z > 255 ? 255 : z) << (16 - 8 * c); }
+        *o = (*o & 0xff000000u) | v; }
+    free(s); return hd;
+}
 static int nc3_tex_hd(int id, const uint8_t *px, int w, int h, uint32_t key)
 {
     if (nc3_hd_tried[id]) return nc3_hd_handle[id];
     nc3_hd_tried[id] = 1; nc3_hd_handle[id] = -1;
+    nc3_hd_looks++; { static int tm = -1, nl; if (tm < 0) tm = getenv("S2CARTIME") != 0; if (tm && nl++ < 400) LOG("car time: HD look-up texture %d %dx%d", id, w, h); }
     static int on = -1; if (on < 0) { const char *e = getenv("S2CARHD"); on = e ? atoi(e) : 1; }
     if (!on || w < 8 || h < 8) return -1;
     uint32_t hs = 2166136261u; for (int i = 0; i < w * h * 4; i++) hs = (hs ^ px[i]) * 16777619u;
@@ -594,7 +643,8 @@ static int nc3_tex_hd(int id, const uint8_t *px, int w, int h, uint32_t key)
         }
     }
     int W, H; snprintf(fn, sizeof fn, "car_hd/%08x.bmp", hs);
-    uint32_t *hd = sky_bmp_load(fn, &W, &H); if (!hd) return -1;
+    uint64_t host_time_us(void); uint64_t t0_ = host_time_us();
+    uint32_t *hd = sky_bmp_load(fn, &W, &H); if (!hd) hd = hd_lit(hs, px, w, h, &W, &H); nc3_hd_us_last = host_time_us() - t0_; nc3_hd_us += nc3_hd_us_last; if (!hd) return -1;
     int anyt = 0; for (int i = 0; i < w * h && !anyt; i++) anyt = px[4 * i + 3] < 128;
     if (anyt) for (int Y = 0; Y < H; Y++) for (int X = 0; X < W; X++) {   /* alpha: bilinear of the original, threshold 0.5 */
         float fx = (X + 0.5f) * w / W - 0.5f, fy = (Y + 0.5f) * h / H - 0.5f; int x0 = (int)(fx + 1) - 1, y0 = (int)(fy + 1) - 1; float tx = fx - x0, ty = fy - y0, a = 0;
@@ -604,16 +654,49 @@ static int nc3_tex_hd(int id, const uint8_t *px, int w, int h, uint32_t key)
         if (a < 128) *d = key & 0xffffffu;
         else { *d |= 0xff000000u; if ((*d & 0xffffffu) == (key & 0xffffffu)) *d ^= 1; }   /* an opaque texel never equals the key */
     }
-    nc3_hd_handle[id] = render->texture_create(W, H, hd); free(hd);
+    uint64_t t1_ = host_time_us(); nc3_hd_alpha_us += t1_ - t0_ - (nc3_hd_us_last);
+    nc3_hd_handle[id] = render->texture_create(W, H, hd); free(hd); nc3_hd_create_us += host_time_us() - t1_;
     { static int nl; if (nl++ < 40) LOG("nc3: HD car texture %s (%dx%d, was %dx%d) for texture %d", fn, W, H, w, h, id); }
     return nc3_hd_handle[id];
 }
+/* the texture caches per game texture id (tex_handle, nc3_hd_handle) hold a picture the game may replace at the same
+ * id (menu screens: each team's garage reloads the texture pages; user 2026-12-20: wrong textures on the cars).
+ * Once per texture re-read (worlddump.c world_tex_gen) each cached id compares a hash of its current picture. */
+static unsigned th_gen[0xc00]; static uint32_t th_hash[0xc00];
+static void tex_cache_check(int id, const uint8_t *px, int w, int h)
+{
+    extern unsigned world_tex_gen;
+    static int on = -1; if (on < 0) { const char *e = getenv("S2TEXCHECK"); on = e ? atoi(e) : 1; } if (!on) return;
+    if (th_gen[id] == world_tex_gen + 1) return;   /* (+1: 0 = never seen) */
+    th_gen[id] = world_tex_gen + 1;
+    uint32_t world_tex_sig(int); uint32_t hsh = world_tex_sig(id) ^ (uint32_t)(w * 65536 + h); (void)px;   /* the record's content signature (the texels change when keyed in place) */
+    if (hsh == th_hash[id]) return;
+    { static int tm = -1, nl; if (tm < 0) tm = getenv("S2CARTIME") != 0; if (tm && th_hash[id] && nl++ < 60) LOG("car time: texture %d changed (%08x -> %08x, %dx%d, gen %u)", id, th_hash[id], hsh, w, h, world_tex_gen); }
+    th_hash[id] = hsh;
+    if (tex_handle[id] >= 0) {
+        render->texture_destroy(tex_handle[id]); tex_handle[id] = -1; }
+    if (nc3_hd_tried[id]) { if (nc3_hd_handle[id] >= 0) render->texture_destroy(nc3_hd_handle[id]); nc3_hd_tried[id] = 0; nc3_hd_handle[id] = -1; }
+}
+static int nc3_tex_(int id, int keyed, uint32_t *key);
 static int nc3_tex(int id, int keyed, uint32_t *key)
+{
+    uint64_t host_time_us(void); uint64_t t0 = host_time_us(); int r = nc3_tex_(id, keyed, key); nc3_tex_us += host_time_us() - t0; nc3_tex_calls++; return r;
+}
+static int nc3_tex_(int id, int keyed, uint32_t *key)
 {
     if (id < 0 || id >= 0xc00) return -1;
     int w, h; const uint8_t *px = world_tex_rgba(id, keyed, &w, &h, key);
     if (!px) return -1;
-    { int hd = nc3_tex_hd(id, px, w, h, *key); if (hd >= 0) return hd; }   /* HD car texture */
+    tex_cache_check(id, px, w, h);
+    {   /* debug S2SCENEDUMP: car textures, once per decode generation, with a noise score (neighbour difference) */
+        static int dbg = -1; static unsigned seen[0xc00]; extern unsigned world_tex_gen;
+        if (dbg < 0) dbg = getenv("S2SCENEDUMP") != 0;
+        if (dbg && seen[id] != world_tex_gen + 1) { seen[id] = world_tex_gen + 1; double sc = 0; long nn = 0;
+            for (int y = 0; y < h; y++) for (int x = 0; x + 1 < w; x++) { const uint8_t *p0 = px + 4 * (y * w + x); for (int c = 0; c < 3; c++) sc += abs((int)p0[c] - (int)p0[4 + c]); nn++; }
+            uint32_t inf[4] = { 0 }; char fn[400]; snprintf(fn, sizeof fn, "%s\\car_tex_%04d.bmp", shot_dir, id); world_tex_bmp(id, fn, inf);
+            LOG("car tex %d: %dx%d fmt %u lod %u asp %u data %08x noise %.1f", id, w, h, inf[0], inf[1], inf[2], inf[3], nn ? sc / nn : 0); } }
+    if (hd_defer_on() && !nc3_hd_tried[id]) { hd_queue_add(id, keyed); }   /* menu room: the HD picture comes later (no freeze) */
+    else { int hd = nc3_tex_hd(id, px, w, h, *key); if (hd >= 0) return hd; }   /* HD car texture */
     if (tex_handle[id] < 0) {
         uint32_t *argb = malloc(sizeof *argb * (size_t)(w * h));
         for (int i = 0; i < w * h; i++) argb[i] = (uint32_t)px[4 * i + 3] << 24 | (uint32_t)px[4 * i] << 16 | (uint32_t)px[4 * i + 1] << 8 | px[4 * i + 2];
@@ -806,7 +889,8 @@ static int nc3_draw_car(uint32_t o)
     if (ordm == 99) { const char *e = getenv("S2NC3ORD"); ordm = e ? atoi(e) : 0; ordlock = 1; LOG("nc3: polygon orders %s (S2NC3ORD: 0 = every polygon, default; 1 / -1 = the order the engine picks, 2 = auto)", e ? e : "0"); if (ordm == 2) ordlock = 0; }
     int mode = ordm != 2 ? ordm : (st4[1] && st4[3] && (double)st4[2] / st4[3] > (double)st4[0] / st4[1]) ? -1 : 1;
     float camf[3] = { (float)cc.fpos[0], (float)cc.fpos[1], (float)cc.fpos[2] };
-    int n = car_mesh(o, ct, 4096, camf, mode, ordlock ? 0 : st4); if (!n) return 0;
+    uint64_t host_time_us(void); uint64_t tm0_ = host_time_us();
+    int n = car_mesh(o, ct, 4096, camf, mode, ordlock ? 0 : st4); nc3_mesh_us += host_time_us() - tm0_; if (!n) return 0;
     int n0_dbg = n; float cen_dbg[3] = { 0, 0, 0 }; for (int i = 0; i < n; i++) for (int k = 0; k < 3; k++) cen_dbg[k] += ct[i].p[0][k] / n;
     if (!ordlock && st4[1] > 200000) { ordlock = 1; ordm = (double)st4[2] / st4[3] > (double)st4[0] / st4[1] ? -1 : 1;
         LOG("nc3: picked-order polygons passing the back-face test: d = camera - centre %.1f %%, centre - camera %.1f %% -> sign %d", 100.0 * st4[0] / st4[1], 100.0 * st4[2] / st4[3], ordm); }
@@ -837,6 +921,10 @@ static int nc3_draw_car(uint32_t o)
     /* parts with a single polygon (rim faces) */
     int ppart[13] = { 0 }; for (int i = 0; i < n; i++) if (ct[i].part < 13) ppart[ct[i].part]++;
     for (int i = 0; i < n; i++) prim[i] = ct[i].part < 13 && ppart[ct[i].part] <= 2;
+    /* tyres (user 2026-12-20, SUV: the wheels looked transparent): parts made only of untextured 80h polygons. They are
+     * not the black inner shell (80h mixed into a body part, painted first without depth): opaque, with depth */
+    uint8_t not80[13] = { 0 }; for (int i = 0; i < n; i++) if (ct[i].part < 13 && ct[i].type != 0x80) not80[ct[i].part] = 1;
+    #define NC3_SHELLPOLY(i) (ct[i].type == 0x80 && (ct[i].part >= 13 || not80[ct[i].part]))
     RState b = tmpl[0];
     b.cc_func = 3; b.cc_fac = 8; b.cc_loc = 1; b.cc_oth = 1; b.cc_inv = 0;
     b.ac_func = 3; b.ac_fac = 8; b.ac_loc = 1; b.ac_oth = 1; b.ac_inv = 0;
@@ -846,9 +934,9 @@ static int nc3_draw_car(uint32_t o)
     static int shell = -1; if (shell < 0) { const char *e = getenv("S2NC3SHELL"); shell = e ? atoi(e) : 1; }   /* 1: the black inner shell (80h) first, no depth write, as the game paints it (the body covers it, it shows only through the glass) */
     /* NC5 fill (2026-12-09): the body polygons do not all share their corners (T-junctions between parts / polygons), so 1-pixel
      * cracks showed the black inner shell painted under them (dashed dark lines along the window frames, also with the game's own
-     * look). Step 1 = an underpaint: the opaque body polygons again, grown by S2NC3FILL game pixels (default 0.5, 0 = off), no depth
+     * look). Step 1 = an underpaint: the opaque body polygons again, grown by S2NC3FILL game pixels (default 0 since the watertight repair of 2026-12-20, 0 = off), no depth
      * write, no ray structure, right after the shell: the cracks then show the body's own colour. */
-    static float fillpx = -1; if (fillpx < 0) { const char *e = getenv("S2NC3FILL"); fillpx = e ? (float)atof(e) : 0.5f; if (fillpx < 0) fillpx = 0; LOG("nc3: crack fill under the body %.2f px (S2NC3FILL)", fillpx); }
+    static float fillpx = -1; if (fillpx < 0) { const char *e = getenv("S2NC3FILL"); fillpx = e ? (float)atof(e) : 0.0f; if (fillpx < 0) fillpx = 0; LOG("nc3: crack fill under the body %.2f px (S2NC3FILL)", fillpx); }
     for (int step = 0; step < 4; step++) {
         int pass = step == 0 ? -1 : step == 3 ? 1 : 0, fillp = step == 1;
         if ((step == 0 && !shell) || (fillp && (fillpx <= 0 || nc3_dbg))) continue;
@@ -872,7 +960,7 @@ static int nc3_draw_car(uint32_t o)
         RState s = b; int cur_tex = -2, cur_type = -1, cur_prim = -1;
         for (int i = 0; i < n; i++) {
             int ty = ct[i].type, alpha = ty == 0x100 || ty == 0x120;
-            if (pass < 0 ? ty != 0x80 : (alpha != pass || (pass == 0 && ty == 0x80 && shell))) continue;
+            if (pass < 0 ? !NC3_SHELLPOLY(i) : (alpha != pass || (pass == 0 && shell && NC3_SHELLPOLY(i)))) continue;
             if (fillp && (ty == 0x80 || prim[i])) continue;   /* fill: the painted body only (not the shell, not the rim faces) */
             if (ty == 0xa0) continue;      /* glass: the game draws it (mode 0, see nr3_tri), none (1), or mask only after the passes (2) */
             if (ct[i].tex != cur_tex || ty != cur_type || prim[i] != cur_prim || nc3_nvb + 12 > 3 * 4096) {
@@ -898,7 +986,7 @@ static int nc3_draw_car(uint32_t o)
     if (shell) {   /* the shell's depth only (no colour, no mask, not in the ray structure): what comes later stays behind it */
         RState s = b; s.blend_src = 4; s.blend_dst = 0; s.color_mask = 0; s.alpha_mask = 0; s.tex = -1; s.cc_oth = 0; s.ac_oth = 0;
         static const float blk[3] = { 0, 0, 0 };
-        for (int i = 0; i < n; i++) if (ct[i].type == 0x80) { if (nc3_nvb + 12 > 3 * 4096) nc3_flush(&s, 0); nc3_emit(M, (const float (*)[5])ct[i].p, blk); }
+        for (int i = 0; i < n; i++) if (NC3_SHELLPOLY(i)) { if (nc3_nvb + 12 > 3 * 4096) nc3_flush(&s, 0); nc3_emit(M, (const float (*)[5])ct[i].p, blk); }
         nc3_flush(&s, 0);
     }
     if (nc3_glassmode == 3 && !nc3_dbg) {   /* the dark glass depth only (no colour, no mask, not in the ray structure): what lies behind stays hidden */
@@ -931,16 +1019,105 @@ static int nc3_draw_car(uint32_t o)
     return 1;
 }
 
+/* the menu scene's cars (user 2026-12-20, garage cars popping in): the garage screens put their cars in the object slot
+ * table [13dacc] (180 slots, ffffffff = free) only while the scene is drawn (7a740 -> 839ec culls them by distance /
+ * box). Read during a car draw, once per frame: every car of the scene, drawn or not. */
+static uint32_t mcar_obj[32]; static int mcar_n, mcar_ok[32]; static uint32_t mcar_frame, mcar_drawn_frame;
+static void menu_cars_capture(void)
+{
+    if (mcar_frame == nc3_frame_no) return; mcar_frame = nc3_frame_no;
+    uint32_t gl = va_to_lin_pub(0x13dacc), mt = (uint32_t)g32(va_to_lin_pub(0x154760)); int n = 0;
+    for (int i = 0; i < 180; i++) { uint32_t w = (uint32_t)g32(gl + 4 * (uint32_t)i); if (!w) break; if (w == 0xffffffffu || (w & 0x40000000u) || !okl(w, 0x40)) continue;
+        uint32_t mi = (uint32_t)g32(w); int parts = mi < 8192 && okl(mt + 4 * mi, 4) ? g32((uint32_t)g32(mt + 4 * mi) + 0x14) : 0;
+        if (parts >= 4 && n < 32) mcar_obj[n++] = w; }
+    { static int nl, lastn = -1; if (n != lastn && nl++ < 30) { char b2[300]; int l = 0; b2[0] = 0; for (int i = 0; i < n; i++) l += snprintf(b2 + l, sizeof b2 - l, " %08x:m%u", mcar_obj[i], (unsigned)g32(mcar_obj[i]));
+        LOG("menu cars: %d in the scene's object table:%s", n, b2); } lastn = n; }
+    int same = n == mcar_n; static uint32_t prev[32]; for (int i = 0; i < n && same; i++) same = prev[i] == mcar_obj[i];
+    mcar_n = n; memcpy(prev, mcar_obj, sizeof prev);
+    if (!same && n) menu_cars_preload();
+}
+/* every car of the menu scene, drawn natively right after the room, each frame, whether the game draws it or not
+ * (user 2026-12-20: "les voitures pop encore": the game's 30-year-old visibility test decided). env S2MENUCARS=0 off. */
+static void menu_scene_cars_draw(void)
+{
+    if (mcar_drawn_frame == nc3_frame_no) return; mcar_drawn_frame = nc3_frame_no;
+    static int own = -1; if (own < 0) { const char *e = getenv("S2MENUCARS"); own = e ? atoi(e) : 1; }
+    if (!own || !nc3_on || !have_tmpl[0]) return;
+    menu_cars_capture();
+    uint32_t sv_tag = nc3_cur_tag; int sv_car = nr3_cur_car, sv_drop = nc3_drop, sv_world = nr3_cur_world;
+    for (int j = 0; j < mcar_n; j++) { nc3_cur_tag = mcar_obj[j]; nr3_cur_car = 1; nr3_cur_world = 0; mcar_ok[j] = nc3_draw_car(mcar_obj[j]); }
+    nc3_cur_tag = sv_tag; nr3_cur_car = sv_car; nc3_drop = sv_drop; nr3_cur_world = sv_world;
+}
 void nr_obj_draw(CPU *c)               /* int FE at 0x84033, replaces sub eax,eax */
 {
     c->eax = 0;
-    if (!nr3_ready) { nr3_cur_world = 0; nr3_cur_car = 0; nc3_cur_tag = 0; nc3_drop = 0; return; }
+    {   /* probe (env S2NC3MENUPROBE): objects drawn outside a race (menus: the car viewer), with the camera */
+        static int pr = -1; static uint32_t last_t; if (pr < 0) pr = getenv("S2NC3MENUPROBE") != 0;
+        if (pr && !nr3_ready) { extern uint32_t host_ticks_ms(void); uint32_t t = host_ticks_ms();
+            if (t - last_t > 700) { last_t = t; uint32_t o = (uint32_t)g32(c->edx + 0xd8); uint32_t ob = o & ~0x40000000u, mt = (uint32_t)g32(va_to_lin_pub(0x154760)), mi = okl(ob, 0x24) ? (uint32_t)g32(ob) : 0xffffffffu;
+                int parts = mi < 8192 && okl(mt + 4 * mi, 4) ? g32((uint32_t)g32(mt + 4 * mi) + 0x14) : -1; NrCam cc; int okc = nr_cam_read(&cc);
+                LOG("menu probe: obj %08x model %u parts %d flags %08x | cam %d pos %d %d %d fm %.3f %.3f %.3f / %.3f %.3f %.3f / %.3f %.3f %.3f scale %.3f",
+                    o, mi, parts, okl(ob, 8) ? (unsigned)g32(ob + 4) : 0, okc, cc.fpos[0], cc.fpos[1], cc.fpos[2], cc.fm[0], cc.fm[1], cc.fm[2], cc.fm[3], cc.fm[4], cc.fm[5], cc.fm[6], cc.fm[7], cc.fm[8], cc.scale); } } }
+    {   /* probe (env S2GARAGEPROBE): every distinct object drawn outside a race (garage geometry?) */
+        static int gp = -1; if (gp < 0) gp = getenv("S2GARAGEPROBE") != 0;
+        if (gp && !nr3_ready) { static uint32_t seen[512]; static int ns;
+            uint32_t raw = (uint32_t)g32(c->edx + 0xd8), ob = raw & ~0x40000000u, mt = (uint32_t)g32(va_to_lin_pub(0x154760));
+            uint32_t mi = okl(ob, 0x24) ? (uint32_t)g32(ob) : 0xffffffffu; int k = 0; while (k < ns && seen[k] != ob) k++;
+            if (k == ns && ns < 512) { seen[ns++] = ob;
+                int parts = mi < 8192 && okl(mt + 4 * mi, 4) ? g32((uint32_t)g32(mt + 4 * mi) + 0x14) : -1;
+                LOG("garage probe: obj %08x tag %d model %u parts %d flags %08x pos %d %d %d", ob, (raw >> 30) & 1, mi, parts, okl(ob, 8) ? (unsigned)g32(ob + 4) : 0,
+                    okl(ob, 0x14) ? (int)g32(ob + 8) : 0, okl(ob, 0x14) ? (int)g32(ob + 12) : 0, okl(ob, 0x14) ? (int)g32(ob + 16) : 0); } } }
+    if (!nr3_ready) {   /* menus (user 2026-12-20 "applique le nouveau render aux menus"): the car viewer's cars natively, no world.
+                           env S2NC3MENU=0: the game's own cars there */
+        static int menu = -1; if (menu < 0) { const char *e = getenv("S2NC3MENU"); menu = e ? atoi(e) : 1; }
+        nr3_cur_world = 0; nr3_cur_car = 0; nc3_cur_tag = 0; nc3_drop = 0; nc3_menu_obj = 0;
+        uint32_t raw = (uint32_t)g32(c->edx + 0xd8), o = raw & ~0x40000000u;
+        {   static int ge = -1; if (ge < 0) { const char *e = getenv("S2GARAGE"); ge = e ? atoi(e) : 1; }
+            if (ge && !(raw & 0x40000000u) && okl(o, 0x40) && !(g32(o + 4) & 0x8000)) {   /* G1: an untagged object (garage wall, barrel...) */
+                int k = 0; while (k < gframe_n && gframe_obj[k] != o) k++;
+                if (k == gframe_n && gframe_n < 256) { gframe_obj[gframe_n++] = o;
+                    if (gframe_n == 4 && nr3_garage) { float M[16]; int ok = nr_view(M); if (ok) nr3_static_frame(M);   /* this frame's world -> ray camera transform */
+                        static int lg; if (!lg++) LOG("nr3: menu scene on screen, ray transform %s", ok ? "set" : "NOT set (no camera)"); } } } }
+        if (!menu || !nc3_on) return;
+        if (!(raw & 0x40000000u) || !okl(o, 0x40)) return;
+        uint32_t mt = (uint32_t)g32(va_to_lin_pub(0x154760)), mi = (uint32_t)g32(o);
+        int parts = mi < 8192 && okl(mt + 4 * mi, 4) ? g32((uint32_t)g32(mt + 4 * mi) + 0x14) : 0;
+        if ((g32(o + 4) & 0x8000) || parts < 4 || model_flat_quad(mi)) return;
+        if (!have_tmpl[0]) return;   /* (the first opaque menu triangle gives it, see nr3_tri) */
+        nr3_cur_car = 1; nc3_cur_tag = o; nc3_menu_obj = o;
+        {   /* probe S2SCENEPROBE: the object list being drawn ([7d5ac], 839ec) while a menu car is drawn */
+            static int pr = -1; static uint32_t last; if (pr < 0) pr = getenv("S2SCENEPROBE") != 0;
+            extern uint32_t host_ticks_ms(void); uint32_t t = host_ticks_ms();
+            if (pr && t - last > 1500) { last = t; uint32_t ol = (uint32_t)g32(va_to_lin_pub(0x7d5ac)); char w2[700]; int l2 = 0; w2[0] = 0;
+                if (okl(ol, 4)) for (int i = 0; i < 40; i++) { uint32_t w = (uint32_t)g32(ol + 4 * (uint32_t)i); if (!w) break; uint32_t ob = w & ~0x40000000u;
+                    l2 += snprintf(w2 + l2, sizeof w2 - l2, " %08x", w); if (okl(ob, 0x14) && !(w & 0x40000000u)) l2 += snprintf(w2 + l2, sizeof w2 - l2, ":m%u", (unsigned)g32(ob)); }
+                LOG("scene probe: drawing car %08x model %u, list [7d5ac] %08x (13dacc = %08x):%s", o, (unsigned)g32(o), ol, va_to_lin_pub(0x13dacc), w2); } }
+        {   /* debug S2CARTIME=1: time of each menu car draw over 2 ms, and the first draw of each car object */
+            static int tm = -1; if (tm < 0) tm = getenv("S2CARTIME") != 0;
+            uint64_t host_time_us(void); uint64_t t0 = tm ? host_time_us() : 0;
+            nc3_drop = nc3_draw_car(o);
+            if (mi < 8192 && !pl_model[mi]) car_preload_queue(mi);
+            if (tm) { uint64_t dt = host_time_us() - t0; static uint32_t seen[64]; int k, fresh = 1;
+                for (k = 0; k < 64; k++) if (seen[k] == o) { fresh = 0; break; }
+                if (fresh) { static int nx; seen[nx++ & 63] = o; }
+                if (fresh || dt > 2000) { extern unsigned world_tex_gen; extern long world_sig_calls, world_decodes; LOG("car time: object %08x model %u %s %.2f ms (mesh %.2f, textures %.2f in %ld calls, hd loads %.2f in %ld; texture generation %u, signatures %ld, decodes %ld)", o, mi, fresh ? "first draw" : "draw", dt / 1000.0, nc3_mesh_us / 1000.0, nc3_tex_us / 1000.0, nc3_tex_calls, nc3_hd_us / 1000.0, nc3_hd_looks, world_tex_gen, world_sig_calls, world_decodes); world_sig_calls = world_decodes = 0; }
+                nc3_hd_us = nc3_tex_us = nc3_mesh_us = 0; nc3_tex_calls = nc3_hd_looks = 0; } }
+        return;
+    }
     uint32_t o = (uint32_t)g32(c->edx + 0xd8) & ~0x40000000u;
     nr3_cur_world = rng_has(o) && !excl_has(o); nr3_cur_car = !rng_has(o);
+    if (nr3_cur_world) mw_seen_cur = 1;
+    { static int t = -1; if (t < 0) { const char *e = getenv("S2MENUSPECDROP"); t = e && atoi(e); }   /* test: menu world special objects (glows) hidden */
+      if (t && nr3_menu_world && rng_has(o) && excl_has(o)) nr3_cur_world = 1; }
     if (nc1_env > 0 && nr3_cur_car) nc1_seen(o);
     if (nr3_cur_car) nc2_snap((uint32_t)g32(c->edx + 0xd8));
     nc3_cur_tag = nr3_cur_car && ((uint32_t)g32(c->edx + 0xd8) & 0x40000000u) ? o : 0;
     nc3_drop = 0;
+    { static int pr = -1; if (pr < 0) pr = getenv("S2MENUOTHERLOG") != 0;   /* debug: what else the game draws in a menu room */
+      if (pr && nr3_menu_world && nr3_cur_car) { static uint32_t seen[64]; static int ns; int k = 0; while (k < ns && seen[k] != o) k++;
+        if (k == ns && ns < 64) { seen[ns++] = o; uint32_t mt = (uint32_t)g32(va_to_lin_pub(0x154760)), mi = (uint32_t)g32(o);
+            LOG("menu other: object %08x model %u flags %08x parts %d flat %d tag %d pos %d %d %d", o, mi, (unsigned)g32(o + 4), mi < 8192 ? (int)g32((uint32_t)g32(mt + 4 * mi) + 0x14) : -1, model_flat_quad(mi),
+                ((uint32_t)g32(c->edx + 0xd8) & 0x40000000u) != 0, (int)g32(o + 8), (int)g32(o + 12), (int)g32(o + 16)); } } }
     if (nr_shadow_live > 0 && nc3_on && model_flat_quad((uint32_t)g32(o))) { nc3_cur_tag = o; nc3_drop = 1; nc3_ngv = 0; st_nc3_shadow++; return; }   /* ray-traced car shadows on: the game's flat shadow quad (model 711) is dropped */
     if (nc3_cur_tag) {   /* cars only: camera-facing objects (flag 8000h: smoke puffs) and models of < 4 parts stay the game's */
         uint32_t mt = (uint32_t)g32(va_to_lin_pub(0x154760)), mi = (uint32_t)g32(o);
@@ -948,46 +1125,244 @@ void nr_obj_draw(CPU *c)               /* int FE at 0x84033, replaces sub eax,ea
         if ((g32(o + 4) & 0x8000) || parts < 4) nc3_cur_tag = 0;
     }
     if (nc3_cur_tag) cam_note_car(o);   /* look around: orbit centre */
+    if (nc3_cur_tag && nr3_menu_world) menu_cars_capture();
     if (nc3_on && nr3_on && nc3_cur_tag && have_tmpl[0]) {
-        if (!nr3_drawn) { nr3_drawn = 1; nr3_draw_world(); nr3_native = 1; }   /* the world first: blended car parts must lie over it */
-        nc3_drop = nc3_draw_car(o);
+        if (!nr3_drawn && NR3_WORLD_SHOWN) { nr3_drawn = 1; nr3_draw_world(); nr3_native = 1; if (nr3_menu_world) menu_scene_cars_draw(); }   /* the world first: blended car parts must lie over it */
+        static int own = -1; if (own < 0) { const char *e = getenv("S2MENUCARS"); own = e ? atoi(e) : 1; }
+        int k = 0; while (k < mcar_n && mcar_obj[k] != o) k++;
+        if (own && nr3_menu_world && NR3_WORLD_SHOWN && k < mcar_n) { menu_scene_cars_draw(); nc3_cur_tag = o; nc3_drop = mcar_ok[k]; }   /* drawn with the room already */
+        else nc3_drop = nc3_draw_car(o);
     }
 }
 
 static void nr3_unload(void)
 {
     for (int i = 0; i < 0xc00; i++) if (tex_handle[i] >= 0) { render->texture_destroy(tex_handle[i]); tex_handle[i] = -1; }
+    { void flat_free_pub(void); flat_free_pub(); }
     for (int i = 0; i < 0xc00; i++) { if (nc3_hd_tried[i] && nc3_hd_handle[i] >= 0) render->texture_destroy(nc3_hd_handle[i]); nc3_hd_tried[i] = 0; nc3_hd_handle[i] = -1; }   /* HD car textures: texture numbers change per track */
     { extern int nr3_static_built; if (nr3_static_built) { int dxr_static_world(const float *, const void *, int, int); dxr_static_world(0, 0, 0, 0); nr3_static_built = 0; } }   /* SK4b: the static world goes with the track */
-    nr3_ready = 0;
+    nr3_ready = 0; nr3_garage = 0; scene_n = 0; scene_dirty = 0;
 }
-static void nr3_load(void)
+static void nr3_static_frame(const float M[16]);   /* G1: a small world in the menus (championship / time attack garage) */
+static void nr3_static_build(void);
+/* the world's materials: texture of each (nr3 texture handles, made once per game texture id) */
+/* menu worlds: the game loads a screen's texture pages after the world exists (user 2026-12-20: a pink rectangle and a
+ * dark smear on the garage wall = the previous screen's picture at that texture number). Every 10 frames the textures
+ * of the world are compared with the game's records; a changed one is decoded again. */
+/* flat (type 80h) world materials: a 1x1 texture of the polygon's RGB565 colour (worlddump.c mat_find), one per colour */
+int world_mat_flat(int mi);
+static int flat_h[256]; static uint16_t flat_c[256]; static int nflat;
+static uint32_t flat_argb(int c) { return 0xff000000u | (uint32_t)((c >> 11 & 31) << 3) << 16 | (uint32_t)((c >> 5 & 63) << 2) << 8 | (uint32_t)((c & 31) << 3); }
+static int flat_tex(int c)
 {
-    nr3_unload();
-    world_decode(0);
-    const uint32_t (*r)[2]; nrng = world_obj_ranges(&r);
-    if (nrng < 64) { static int last = -1; if (nrng != last) LOG("nr3: world with %d cell lists: not a track, not drawn", nrng); last = nrng; return; }
-    free(rng); rng = malloc(sizeof *rng * (size_t)nrng); memcpy(rng, r, sizeof *rng * (size_t)nrng);
-    for (int i = 1; i < nrng; i++) { uint32_t a = rng[i][0], b = rng[i][1]; int j = i - 1; while (j >= 0 && rng[j][0] > a) { rng[j + 1][0] = rng[j][0]; rng[j + 1][1] = rng[j][1]; j--; } rng[j + 1][0] = a; rng[j + 1][1] = b; }
-    nmat3 = world_mat_count();
-    free(mat_tex); free(mat_type); free(mat_key);
-    mat_tex = malloc(sizeof *mat_tex * (size_t)(nmat3 + 1)); mat_type = malloc(sizeof *mat_type * (size_t)(nmat3 + 1)); mat_key = malloc(sizeof *mat_key * (size_t)(nmat3 + 1));
-    int ntex = 0, nbad = 0;
+    for (int i = 0; i < nflat; i++) if (flat_c[i] == c) return flat_h[i];
+    if (nflat >= 256) return -1;
+    uint32_t px = flat_argb(c); int h = render->texture_create(1, 1, &px);
+    flat_c[nflat] = (uint16_t)c; flat_h[nflat] = h; nflat++; return h;
+}
+static void flat_free(void) { for (int i = 0; i < nflat; i++) if (flat_h[i] >= 0) render->texture_destroy(flat_h[i]); nflat = 0; }
+void flat_free_pub(void) { flat_free(); }
+/* animated world materials (frame lists on the race time, worlddump.c world_mat_anim_id): the frame the game shows now.
+ * Water, signs, screens; before, the native world kept the first frame. env S2NR3ANIM=0: off. */
+int world_mat_anim_id(int mi);
+static int *anim_cur; static int anim_n_for = -1;
+static void nr3_mats_animate(void)
+{
+    static int on = -1; if (on < 0) { const char *e = getenv("S2NR3ANIM"); on = e ? atoi(e) : 1; } if (!on || !mat_tex) return;
+    if (anim_n_for != nmat3) { free(anim_cur); anim_cur = malloc(sizeof *anim_cur * (size_t)(nmat3 + 1)); for (int m = 0; m <= nmat3; m++) anim_cur[m] = -3; anim_n_for = nmat3;
+        int na = 0; for (int m = 0; m < nmat3; m++) if (world_mat_anim_id(m) >= 0) na++; LOG("nr3: %d animated materials (S2NR3ANIM)", na); }
+    for (int m = 0; m < nmat3; m++) {
+        if (anim_cur[m] == -1) continue;
+        int id = world_mat_anim_id(m); if (id < 0) { anim_cur[m] = -1; continue; }
+        if (id == anim_cur[m] || id >= 0xc00) continue;
+        int keyed = mat_type[m] == 0x40, w, h; uint32_t key; const uint8_t *px = world_tex_rgba(id, keyed, &w, &h, &key);
+        if (!px) continue;
+        if (tex_handle[id] < 0) {
+            uint32_t *argb = malloc(sizeof *argb * (size_t)(w * h));
+            for (int i = 0; i < w * h; i++) argb[i] = (uint32_t)px[4 * i + 3] << 24 | (uint32_t)px[4 * i] << 16 | (uint32_t)px[4 * i + 1] << 8 | px[4 * i + 2];
+            tex_handle[id] = render->texture_create(w, h, argb); free(argb);
+        }
+        mat_tex[m] = tex_handle[id]; mat_key[m] = key; anim_cur[m] = id;
+    }
+}
+static void nr3_mats_refresh(void)
+{
+    static unsigned fr; if (++fr % 10) return;
+    int world_tex_stale(int); extern unsigned world_tex_gen; int n = 0;
+    for (int m = 0; m < nmat3; m++) { int type = 0, id = -1; world_mat_info(m, &type, &id); if (world_tex_stale(id)) n++; }
+    if (!n) return;
+    world_tex_gen++;
+    int nt = 0;
     for (int m = 0; m < nmat3; m++) {
         int type = 0, id = -1; world_mat_info(m, &type, &id);
-        mat_type[m] = type; mat_tex[m] = -1; mat_key[m] = 0;
-        if (id < 0 || id >= 0xc00) { nbad++; continue; }
-        int keyed = type == 0x40, w, h; uint32_t key;
-        const uint8_t *px = world_tex_rgba(id, keyed, &w, &h, &key);
-        if (!px) { nbad++; continue; }
+        if (id < 0 || id >= 0xc00) continue;
+        int keyed = type == 0x40, w, h; uint32_t key; const uint8_t *px = world_tex_rgba(id, keyed, &w, &h, &key);
+        if (!px) { mat_tex[m] = -1; continue; }
+        tex_cache_check(id, px, w, h);
         mat_key[m] = key;
         if (tex_handle[id] < 0) {
             uint32_t *argb = malloc(sizeof *argb * (size_t)(w * h));
             for (int i = 0; i < w * h; i++) argb[i] = (uint32_t)px[4 * i + 3] << 24 | (uint32_t)px[4 * i] << 16 | (uint32_t)px[4 * i + 1] << 8 | px[4 * i + 2];
-            tex_handle[id] = render->texture_create(w, h, argb); free(argb); ntex++;
+            tex_handle[id] = render->texture_create(w, h, argb); free(argb); nt++;
         }
         mat_tex[m] = tex_handle[id];
     }
+    { extern int nr3_static_built; if (nr3_static_built) { int dxr_static_world(const float *, const void *, int, int); dxr_static_world(0, 0, 0, 0); nr3_static_built = 0; } }   /* rays see the new pictures */
+    LOG("nr3: menu world: %d textures changed in the game, %d pictures made again", n, nt);
+}
+static void nr3_mats_load(int *ntex, int *nbad)
+{
+    nmat3 = world_mat_count();
+    anim_n_for = -1;
+    free(mat_tex); free(mat_type); free(mat_key); free(mat_inside);
+    mat_inside = malloc((size_t)nmat3 + 1); memset(mat_inside, 1, (size_t)nmat3 + 1);
+    mat_tex = malloc(sizeof *mat_tex * (size_t)(nmat3 + 1)); mat_type = malloc(sizeof *mat_type * (size_t)(nmat3 + 1)); mat_key = malloc(sizeof *mat_key * (size_t)(nmat3 + 1));
+    for (int m = 0; m < nmat3; m++) {
+        int type = 0, id = -1; world_mat_info(m, &type, &id);
+        mat_type[m] = type; mat_tex[m] = -1; mat_key[m] = 0;
+        { int fc = world_mat_flat(m); if (fc >= 0) { mat_tex[m] = flat_tex(fc); continue; } }
+        if (id < 0 || id >= 0xc00) { (*nbad)++; continue; }
+        int keyed = type == 0x40, w, h; uint32_t key;
+        const uint8_t *px = world_tex_rgba(id, keyed, &w, &h, &key);
+        if (!px) { (*nbad)++; continue; }
+        tex_cache_check(id, px, w, h);
+        mat_key[m] = key;
+        if (tex_handle[id] < 0) {
+            uint32_t *argb = malloc(sizeof *argb * (size_t)(w * h));
+            for (int i = 0; i < w * h; i++) argb[i] = (uint32_t)px[4 * i + 3] << 24 | (uint32_t)px[4 * i] << 16 | (uint32_t)px[4 * i + 1] << 8 | px[4 * i + 2];
+            tex_handle[id] = render->texture_create(w, h, argb); free(argb); (*ntex)++;
+        }
+        mat_tex[m] = tex_handle[id];
+        { static int dm = -1; if (dm < 0) { const char *e = getenv("S2MENUMATLOG"); dm = e ? atoi(e) : 0; }   /* debug: menu world materials + their pictures (2: race worlds too) */
+          if (dm && (nrng < 64 || dm == 2)) { void world_tex_bmp(int, const char *, uint32_t *); char pth[300]; uint32_t inf[4] = { 0 };
+            snprintf(pth, sizeof pth, "mm\\w%d_m%03d_t%04d.bmp", nrng, m, id); world_tex_bmp(id, pth, inf);
+            LOG("menu world material %d: type %x texture %d %dx%d", m, type, id, w, h);
+            snprintf(pth, sizeof pth, "mm\\w%d_r%03d_t%04d.bmp", nrng, m, id);
+            FILE *f = fopen(pth, "wb"); if (f) { uint8_t hd[54] = { 'B', 'M' }; uint32_t sz = 54 + (uint32_t)(w * h * 4), v;
+                memcpy(hd + 2, &sz, 4); v = 54; memcpy(hd + 10, &v, 4); v = 40; memcpy(hd + 14, &v, 4); memcpy(hd + 18, &w, 4); int nh = -h; memcpy(hd + 22, &nh, 4); hd[26] = 1; hd[28] = 32;
+                fwrite(hd, 1, 54, f); for (int i = 0; i < w * h; i++) { uint8_t q[4] = { px[4 * i + 2], px[4 * i + 1], px[4 * i], px[4 * i + 3] }; if (!q[3]) { q[0] = 0; q[1] = 255; q[2] = 0; } fwrite(q, 1, 4, f); } fclose(f); } } }
+    }
+}
+/* G1 (user 2026-12-20: "les fenêtres devraient refléter le garage en 3d"): the championship / time attack garage is
+ * made of placed objects the game draws (untagged: walls, ceiling, barrels), not of the world grid. Every untagged
+ * object drawn in the menus joins the scene (kept while out of view; a frame whose objects are mostly new starts a
+ * new scene); on growth worlddump.c scene_decode rebuilds the triangles and they go into the ray-traced static
+ * world. env S2GARAGE=0: off. */
+
+static void nr3_scene_build(void)
+{
+    int scene_decode(const uint32_t *, int);
+    long n = scene_decode(scene_obj, scene_n); if (n <= 0) return;
+    { extern int nr3_static_built; if (nr3_static_built) { int dxr_static_world(const float *, const void *, int, int); dxr_static_world(0, 0, 0, 0); nr3_static_built = 0; } }
+    /* the scene's own textures (not the per-id caches the cars share and refresh): made here, destroyed with the scene */
+    static int scene_tex[1024], scene_ntex;
+    for (int i = 0; i < scene_ntex; i++) render->texture_destroy(scene_tex[i]); scene_ntex = 0;
+    nmat3 = world_mat_count();
+    free(mat_tex); free(mat_type); free(mat_key); free(mat_inside);
+    mat_inside = malloc((size_t)nmat3 + 1); memset(mat_inside, 1, (size_t)nmat3 + 1);
+    mat_tex = malloc(sizeof *mat_tex * (size_t)(nmat3 + 1)); mat_type = malloc(sizeof *mat_type * (size_t)(nmat3 + 1)); mat_key = malloc(sizeof *mat_key * (size_t)(nmat3 + 1));
+    int ntex = 0;
+    for (int m = 0; m < nmat3; m++) {
+        int type = 0, id = -1; world_mat_info(m, &type, &id);
+        mat_type[m] = type; mat_tex[m] = -1; mat_key[m] = 0;
+        { int fc = world_mat_flat(m); if (fc >= 0 && scene_ntex < 1024) { uint32_t px = flat_argb(fc); int hnd = render->texture_create(1, 1, &px); if (hnd >= 0) { scene_tex[scene_ntex++] = hnd; mat_tex[m] = hnd; } continue; } }
+        if (id < 0 || id >= 0xc00 || scene_ntex >= 1024) continue;
+        int keyed = type == 0x40, w, h; uint32_t key; const uint8_t *px = world_tex_rgba(id, keyed, &w, &h, &key);
+        if (!px) continue;
+        mat_key[m] = key;
+        uint32_t *argb = malloc(sizeof *argb * (size_t)(w * h));
+        for (int i = 0; i < w * h; i++) argb[i] = (uint32_t)px[4 * i + 3] << 24 | (uint32_t)px[4 * i] << 16 | (uint32_t)px[4 * i + 1] << 8 | px[4 * i + 2];
+        int hnd = render->texture_create(w, h, argb); free(argb);
+        if (hnd >= 0) { scene_tex[scene_ntex++] = hnd; mat_tex[m] = hnd; ntex++; }
+        { static int dmp = -1; if (dmp < 0) dmp = getenv("S2SCENEDUMP") != 0;   /* debug: the scene's textures as shot_dir\scene_tex_<id>.bmp */
+          if (dmp) { extern char shot_dir[]; void world_tex_bmp(int, const char *, uint32_t *); char pth[600]; uint32_t inf[4] = { 0 };
+            snprintf(pth, sizeof pth, "%s\\scene_tex_%04d.bmp", shot_dir, id); world_tex_bmp(id, pth, inf);
+            extern uint8_t *lin_ptr_pub(uint32_t); LOG("scene tex: material %d type %x texture %d %dx%d fmt %u lod %u asp %u data %08x (%p)", m, type, id, w, h, inf[0], inf[1], inf[2], inf[3], (void *)LIN(inf[3])); } }
+    }
+    ntri3 = n; nr3_garage = 1;
+    nobj3 = world_obj_count(); free(ospec); ospec = calloc((size_t)nobj3 + 1, sizeof *ospec);   /* no special objects */
+    nr3_static_build();
+    LOG("nr3: menu scene for the ray tracing: %d objects, %ld triangles, %d materials (%d new textures) (S2GARAGE)", scene_n, n, nmat3, ntex);
+}
+/* car textures loaded ahead in the menus (model_tex_list): when a car is first drawn, the textures of the models around
+ * it (a team's cars are consecutive models) are queued and loaded within a time budget per frame. env S2CARPRELOAD=0 off. */
+static int pl_ids[4096]; static uint8_t pl_key[4096]; static int pl_n, pl_pos;
+static int hq_id[1024]; static uint8_t hq_key[1024], hq_in[0xc00]; static int hq_n;
+static void car_preload_queue(uint32_t mi) { (void)mi; }
+/* every texture of the scene's cars (all parts, levels, frames) loaded at once when the set of cars changes (garage entry,
+ * hidden by the screen change) instead of one by one as the camera passes them. env S2CARPRELOAD=0 off. */
+static void menu_cars_preload(void)
+{
+    static int on = -1; if (on < 0) { const char *e = getenv("S2CARPRELOAD"); on = e ? atoi(e) : 1; } if (!on) return;
+    int model_tex_list(uint32_t, int *, uint8_t *, int); uint64_t host_time_us(void); uint64_t t0 = host_time_us(); int tot = 0; nc3_hd_us = nc3_hd_alpha_us = nc3_hd_create_us = 0;
+    for (int j = 0; j < mcar_n; j++) { int k = model_tex_list(mcar_obj[j], pl_ids, pl_key, 4096); tot += k;
+        for (int i = 0; i < k; i++) { uint32_t key; nc3_tex(pl_ids[i], pl_key[i], &key); } }
+    LOG("car preload: %d textures of %d cars loaded in %.1f ms (HD files read %.1f ms, alpha %.1f ms, GPU textures %.1f ms)", tot, mcar_n, (host_time_us() - t0) / 1000.0, nc3_hd_us / 1000.0, nc3_hd_alpha_us / 1000.0, nc3_hd_create_us / 1000.0);
+}
+static int hd_defer_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("S2CARHDLATE"); on = e ? atoi(e) : 1; } return on && nr3_menu_world && nr3_ready; }
+static void hd_queue_add(int id, int keyed) { if (id < 0 || id >= 0xc00 || hq_in[id] || hq_n >= 1024) return; hq_in[id] = 1; hq_id[hq_n] = id; hq_key[hq_n] = (uint8_t)keyed; hq_n++; }
+static void hd_queue_step(void)   /* once per frame: HD car pictures within 3 ms */
+{
+    if (!hq_n) return;
+    uint64_t host_time_us(void); uint64_t t0 = host_time_us(); int done = 0;
+    while (hq_n && host_time_us() - t0 < 3000) {
+        int id = hq_id[--hq_n], keyed = hq_key[hq_n]; hq_in[id] = 0;
+        if (nc3_hd_tried[id]) continue;
+        int w, h; uint32_t key; const uint8_t *px = world_tex_rgba(id, keyed, &w, &h, &key); if (!px) continue;
+        nc3_tex_hd(id, px, w, h, key); done++; }
+    if (!hq_n) LOG("car HD pictures: queue done");
+}
+static void car_preload_step(void)
+{
+    if (pl_pos >= pl_n) return;
+    uint64_t host_time_us(void); uint64_t t0 = host_time_us(); int done = 0;
+    while (pl_pos < pl_n && host_time_us() - t0 < 3000) { uint32_t key; nc3_tex(pl_ids[pl_pos], pl_key[pl_pos], &key); pl_pos++; done++; }
+    if (pl_pos >= pl_n) LOG("car preload: queue done");
+}
+static void scene_frame_end(void)   /* once per frame (nr_sky_dxr) */
+{
+    car_preload_step();
+    {   /* probe S2SCENEPROBE=1 (menus): the game's scene tables, every 2 s: cell gather (7bf5c: [7bb80] [7bb84] [7c2e0]),
+         * world table [133710], model table [154760], object list [7d5ac] (zero-ended, tagged words skipped: 839ec) */
+        static int pr = -1; static uint32_t last; if (pr < 0) pr = getenv("S2SCENEPROBE") != 0;
+        extern uint32_t host_ticks_ms(void); uint32_t t = host_ticks_ms();
+        if (pr && t - last > 2000) { last = t;
+            uint32_t ol = (uint32_t)g32(va_to_lin_pub(0x7d5ac)); int no = 0, nt = 0; char buf[400]; int bl = 0; buf[0] = 0;
+            if (ol != 0xffffffffu && okl(ol, 4)) for (int i = 0; i < 400; i++) { uint32_t w = (uint32_t)g32(ol + 4 * (uint32_t)i); if (!w) break;
+                if (w & 0x40000000u) { nt++; continue; } no++; if (bl < 360 && okl(w, 0x14)) bl += snprintf(buf + bl, sizeof buf - bl, " %x:m%u", w, (unsigned)g32(w)); }
+            LOG("scene probe: cells [7bb80] %08x [7bb84] %08x [7c2e0] %08x [7c2dc] %08x | world [133710] %08x models [154760] %08x | objects [7d5ac] %08x: %d (+%d tagged words)%s",
+                (unsigned)g32(va_to_lin_pub(0x7bb80)), (unsigned)g32(va_to_lin_pub(0x7bb84)), (unsigned)g32(va_to_lin_pub(0x7c2e0)), (unsigned)g32(va_to_lin_pub(0x7c2dc)),
+                (unsigned)g32(va_to_lin_pub(0x133710)), (unsigned)g32(va_to_lin_pub(0x154760)), ol, no, nt, buf);
+            char w1[300]; int l1 = 0; w1[0] = 0; if (okl(ol, 64)) for (int i = 0; i < 12; i++) l1 += snprintf(w1 + l1, sizeof w1 - l1, " %08x", (unsigned)g32(ol + 4 * (uint32_t)i));
+            uint32_t gl = va_to_lin_pub(0x13dacc); char w2[600]; int l2 = 0; w2[0] = 0;
+            for (int i = 0; i < 4096 && l2 < 540; i++) { uint32_t w = (uint32_t)g32(gl + 4 * (uint32_t)i); if (!w) { l2 += snprintf(w2 + l2, sizeof w2 - l2, " end@%d", i); break; } if (w == 0xffffffffu) continue; uint32_t ob = w & ~0x40000000u;
+                l2 += snprintf(w2 + l2, sizeof w2 - l2, " [%d]", i);
+                l2 += snprintf(w2 + l2, sizeof w2 - l2, " %08x%s", w, okl(ob, 0x14) ? "" : "?"); if (okl(ob, 0x14) && !(w & 0x40000000u)) l2 += snprintf(w2 + l2, sizeof w2 - l2, ":m%u", (unsigned)g32(ob)); }
+            LOG("scene probe: [7d5ac] words%s | list 13dacc (lin %08x):%s", w1, gl, w2); } }
+    if (gframe_n >= 4) {
+        int known = 0; for (int i = 0; i < gframe_n; i++) for (int k = 0; k < scene_n; k++) if (scene_obj[k] == gframe_obj[i]) { known++; break; }
+        if (known * 2 < gframe_n) { scene_n = 0; }   /* another scene */
+        for (int i = 0; i < gframe_n; i++) { int k = 0; while (k < scene_n && scene_obj[k] != gframe_obj[i]) k++; if (k == scene_n && scene_n < 512) { scene_obj[scene_n++] = gframe_obj[i]; scene_dirty = 1; } }
+    }
+    garage_seen = gframe_n >= 4; gframe_n = 0;
+    if (scene_wait > 0) scene_wait--;
+    if (scene_dirty && !scene_wait && !nr3_ready) { scene_dirty = 0; scene_wait = 15; nr3_scene_build(); }
+}
+static void nr3_load(void)
+{
+    world_decode(0);
+    const uint32_t (*r)[2]; nrng = world_obj_ranges(&r);
+    /* menu worlds (user 2026-12-20 "garage entirely native"): each garage / the options room is a small world of its own
+     * (10 cell lists, own world and model tables): decoded whole and drawn natively like a track, independent of the
+     * game's per-frame culling (cars popping in, holes in the far walls). env S2MENUWORLD=0: menus as before (< 64 lists
+     * = not drawn natively). */
+    static int mw = -1; if (mw < 0) { const char *e = getenv("S2MENUWORLD"); mw = e ? atoi(e) : 1; }
+    if (nrng < (mw && !sim_in_race() ? 1 : 64)) { static int last = -1; if (nrng != last) LOG("nr3: world with %d cell lists: not a track, not drawn", nrng); last = nrng; return; }
+    nr3_menu_world = nrng < 64;
+    nr3_unload();
+    free(rng); rng = malloc(sizeof *rng * (size_t)nrng); memcpy(rng, r, sizeof *rng * (size_t)nrng);
+    for (int i = 1; i < nrng; i++) { uint32_t a = rng[i][0], b = rng[i][1]; int j = i - 1; while (j >= 0 && rng[j][0] > a) { rng[j + 1][0] = rng[j][0]; rng[j + 1][1] = rng[j][1]; j--; } rng[j + 1][0] = a; rng[j + 1][1] = b; }
+    int ntex = 0, nbad = 0; nr3_mats_load(&ntex, &nbad);
     ntri3 = world_tri_count();
     free(order); free(tnorm);
     order = malloc(sizeof *order * (size_t)(ntri3 + 1)); tnorm = malloc(sizeof *tnorm * (size_t)(ntri3 + 1));
@@ -996,6 +1371,7 @@ static void nr3_load(void)
     for (int m = 0, s = 0; m < nmat3; m++) { long k = cnt[m]; cnt[m] = s; s += (int)k; }
     for (long t = 0; t < ntri3; t++) {
         order[cnt[world_tri_mat(t)]++] = t;
+        for (int j = 0; j < 3; j++) { const float *q = world_tri_vert5(t, j); if (q[3] < -0.002f || q[3] > 1.002f || q[4] < -0.002f || q[4] > 1.002f) mat_inside[world_tri_mat(t)] = 0; }
         const float *a = world_tri_vert5(t, 0), *b = world_tri_vert5(t, 1), *c = world_tri_vert5(t, 2);
         float e1[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] }, e2[3] = { c[0] - a[0], c[1] - a[1], c[2] - a[2] };
         float n[3] = { e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0] };
@@ -1003,7 +1379,16 @@ static void nr3_load(void)
         float l2 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2];
         if (n[1] * n[1] > 0.8f * l2) { if (n[1] > 0) up++; else down++; }
     }
+    { const char *e = getenv("S2NR3UVLOG"); if (e && atoi(e)) {   /* debug: uv range per material + its picture size */
+        float (*mm)[4] = malloc(sizeof *mm * (size_t)(nmat3 + 1)); for (int m = 0; m <= nmat3; m++) { mm[m][0] = mm[m][1] = 1e9f; mm[m][2] = mm[m][3] = -1e9f; }
+        for (long t = 0; t < ntri3; t++) { int m = world_tri_mat(t); for (int j = 0; j < 3; j++) { const float *q = world_tri_vert5(t, j);
+            if (q[3] < mm[m][0]) mm[m][0] = q[3]; if (q[4] < mm[m][1]) mm[m][1] = q[4]; if (q[3] > mm[m][2]) mm[m][2] = q[3]; if (q[4] > mm[m][3]) mm[m][3] = q[4]; } }
+        for (int m = 0; m < nmat3; m++) { int type = 0, id = -1, w = 0, h = 0; uint32_t key; world_mat_info(m, &type, &id); if (id >= 0) world_tex_rgba(id, type == 0x40, &w, &h, &key);
+            LOG("uvlog: mat %d type %x tex %d %dx%d u %.3f..%.3f v %.3f..%.3f", m, type, id, w, h, mm[m][0], mm[m][2], mm[m][1], mm[m][3]); }
+        free(mm); } }
     free(cnt);
+    { int ni = 0; for (int m = 0; m < nmat3; m++) ni += mat_inside[m]; if (nr3_clamp < 0) { const char *e = getenv("S2NR3CLAMP"); nr3_clamp = e ? atoi(e) : 1; }
+      LOG("nr3: %d of %d materials stay inside their texture: %s", ni, nmat3, nr3_clamp ? "drawn with CLAMP (no edge lines)" : "WRAP as the game (S2NR3CLAMP=0)"); }
     front_sign = up >= down ? 1 : -1;
     objs_load();
     for (int k = 0; k < 2; k++) have_tmpl[k] = 0;
@@ -1028,9 +1413,9 @@ static void nr3_frame(void)
     if (nr3_toggle) { nr3_toggle = 0; if (nr3_env) { nr3_on ^= 1; LOG("nr3: native world %s", nr3_on ? "on" : "off"); } }
     if (!nr3_env) return;
     uint32_t tab = (uint32_t)g32(va_to_lin_pub(0x133710)), m = (uint32_t)g32(va_to_lin_pub(0x154760));
-    if (tab != nr3_tab || m != nr3_mtab) { nr3_tab = tab; nr3_mtab = m; nr3_wait = 50; if (nr3_ready) { nr3_unload(); LOG("nr3: world changed"); } }
+    if (tab != nr3_tab || m != nr3_mtab) { nr3_tab = tab; nr3_mtab = m; nr3_wait = sim_in_race() ? 50 : 6; if (nr3_ready) { nr3_unload(); LOG("nr3: world changed"); } }   /* menus: a small world, taken over within a few frames (user: the swap from the game's picture showed) */
     if (nr3_wait > 0 && --nr3_wait == 0 && okl(tab, 1024) && okl(m, 4)) nr3_load();
-    if (!nr3_ready && nr3_wait == 0) nr3_wait = 100;      /* not loaded (no grid yet, or not a track): try again later */
+    if (!nr3_ready && nr3_wait == 0) nr3_wait = sim_in_race() ? 100 : 20;      /* not loaded (no grid yet, or not a track): try again later */
     if (nr3_ready) objs_check();
     if (nc3_env < 0) { const char *e = getenv("S2NC3"); nc3_env = e && atoi(e) != 0; nc3_on = nc3_env;
         e = getenv("S2REFLTEX"); if (e) { unsigned v; if (sscanf(e, "%x", &v) == 1) nc3_glass = v; }
@@ -1055,7 +1440,8 @@ static void nr3_frame(void)
     if (nr3_ready && nc1_env > 0) nc1_frame();
     if (!nr3_on) { nr3_cur_world = 0; nr3_cur_car = 0; return; }
     for (int k = 0; k < 2; k++) if (cn[k]) { for (int j = 0; j < 3; j++) ccol[k][j] = (float)(csum[k][j] / cn[k]); csum[k][0] = csum[k][1] = csum[k][2] = 0; cn[k] = 0; }
-    maxw_prev = maxw_cur; maxw_cur = 0; nr3_drawn = 0; nr3_native = 0; nr3_cur_world = 0; nr3_cur_car = 0;
+    maxw_prev = maxw_cur; maxw_cur = 0; nr3_drawn = 0; nr3_native = 0; nr3_cur_world = 0; nr3_cur_car = 0; mw_seen_prev = mw_seen_cur; mw_seen_cur = 0;
+    hd_queue_step();
     if (nr3_ready && ++st_frames % 500 == 0) {
         LOG("nr3: %ld frames: per frame %ld native triangles drawn, %ld culled, %ld outside the visible cells, %ld game world triangles dropped; visible cells %s%d (%d lists), far plane %d, game farthest w %.0f",
             st_frames, st_drawn / 500, st_culled / 500, st_hidden / 500, st_drop / 500, vis_all ? "all, " : "", vis_ncells, vis_lists, (int)far_now, maxw_prev);
@@ -1109,7 +1495,25 @@ static int nr4_cell_on(int cell) { return vis_all || (visbits[cell >> 3] >> (cel
 #endif
 static RVertex vbuf[16384 + 16]; static int nvb;
 int nr3_submitting;
-static void nr3_flush(const RState *s) { if (nvb) { nr3_submitting = 1; render->triangles(s, vbuf, nvb); nr3_submitting = 0; } nvb = 0; }   /* the D3D12 backend marks these pixels "native world" in the DXR mask */
+/* world crack fill (user 2026-12-20: thin lines between triangles where the sky shows: T-junctions of the track
+ * polygons): after each material, its triangles again grown by S2NR3GROW game pixels (default half the Insert menu's
+ * polygon growth), no depth write, not in the ray structure: the cracks take the neighbour's colour, the rest is the
+ * same texel again (depth test less-or-equal). */
+static float nr3_world_grow_px(void)
+{
+    static int env = -2; static float ev; if (env == -2) { const char *e = getenv("S2NR3GROW"); env = e != NULL; ev = e ? (float)atof(e) : 0; }
+    return env ? ev : 0.0f;   /* default off: the world is made watertight at decode (world_weld, 2026-12-20) */
+}
+static void nr3_flush(const RState *s)
+{
+    if (nvb) {
+        nr3_submitting = 1; render->triangles(s, vbuf, nvb);
+        float g = nr3_world_grow_px();
+        if (g > 0 && s->blend_src == 4 && s->blend_dst == 0) { RState f = *s; f.depth_mask = 0; nr3_tri_grow = 1; nr3_grow_px = g; render->triangles(&f, vbuf, nvb); nr3_tri_grow = 0; }
+        nr3_submitting = 0;
+    }
+    nvb = 0;
+}   /* the D3D12 backend marks these pixels "native world" in the DXR mask */
 /* SK4 world shadow casters out of view (2026-12-07): the ray structure holds only what the frame draws, so a tree behind
  * the camera or a wall seen from its back cast no shadow. World triangles within S2SHADOWRANGE units (default 9000) of
  * the camera that the frame does not draw (back faces, hidden cells, behind the camera, off screen) go into the ray
@@ -1178,7 +1582,7 @@ static void nr3_static_build(void)
     if (dxr_static_world(v, m, n0, n1)) LOG("nr3: static world for the ray tracing: %d triangles (%d colour-keyed), %.1f ms", n0 + n1, n1, (double)(host_time_us() - t0) / 1000.0);
     free(v); free(m);
 }
-int nr_static_xform(float A[12]) { if (!st_A_ok) return 0; memcpy(A, st_A, sizeof st_A); return 1; }
+int nr_static_xform(float A[12]) { if (!st_A_ok) return 0; memcpy(A, st_A, sizeof st_A); if (!nr3_ready) st_A_ok = 0; return 1; }   /* menus (G1 garage): only for a frame that drew the garage */
 static void nr3_static_frame(const float M[16])
 {
     static const float CX = 319.0f, CY = 260.0f, F = 256.0f, YS = 1.2f;
@@ -1189,6 +1593,54 @@ static void nr3_static_frame(const float M[16])
     }
     st_A_ok = 1;
 }
+static int pick_on = -1, pick_n; static float pick_x, pick_y, pick_z = 1e30f, pick_allz[8]; static long pick_t = -1, pick_all[8];
+static void pick_report(void)
+{
+    { static int done; const char *e = getenv("S2TEXDUMPID"); if (e && !done && nr3_menu_world) { done = 1; void world_tex_bmp(int, const char *, uint32_t *); char pth[300]; uint32_t inf[4];
+        for (const char *q = e; *q; ) { int id = atoi(q); snprintf(pth, sizeof pth, "mm\\id%04d.bmp", id); world_tex_bmp(id, pth, inf);
+            while (*q && *q != ',') q++; if (*q) q++; } } }
+    if (pick_on < 0) { const char *e = getenv("S2PICK"); pick_on = e && sscanf(e, "%f,%f", &pick_x, &pick_y) == 2; }
+    if (!pick_on) return;
+    static uint32_t last; extern uint32_t host_ticks_ms(void); uint32_t tm = host_ticks_ms();
+    if (pick_t >= 0 && tm - last > 100) { last = tm; int mi = world_tri_mat(pick_t), o = world_tri_obj(pick_t), ty = 0, id = -1; world_mat_info(mi, &ty, &id);
+        const float *p0 = world_tri_vert5(pick_t, 0), *p1 = world_tri_vert5(pick_t, 1), *p2 = world_tri_vert5(pick_t, 2);
+        LOG("pick %.0f,%.0f: triangle %ld object %d (%08x, model %u, flags %08x) material %d type %x texture %d z %.0f | %.0f %.0f %.0f uv %.2f %.2f / %.0f %.0f %.0f uv %.2f %.2f / %.0f %.0f %.0f uv %.2f %.2f",
+            pick_x, pick_y, pick_t, o, oaddr[o], (unsigned)g32(oaddr[o]), (unsigned)g32(oaddr[o] + 4), mi, ty, id, pick_z, p0[0], p0[1], p0[2], p0[3], p0[4], p1[0], p1[1], p1[2], p1[3], p1[4], p2[0], p2[1], p2[2], p2[3], p2[4]); }
+    if (pick_n && tm - last < 5) { char b[700]; int bl = 0; b[0] = 0;
+        for (int i = 0; i < pick_n && bl < 640; i++) { int mi = world_tri_mat(pick_all[i]), ty = 0, id = -1; world_mat_info(mi, &ty, &id); int o = world_tri_obj(pick_all[i]);
+            bl += snprintf(b + bl, sizeof b - bl, " [t%ld o%d m%u mat%d ty%x tex%d z%.0f]", pick_all[i], o, (unsigned)g32(oaddr[o]), mi, ty, id, pick_allz[i]); }
+        LOG("pick all:%s", b); }
+    pick_z = 1e30f; pick_t = -1; pick_n = 0;
+}
+static void menu_obj_probe(void)   /* debug S2MENUOBJPROBE: the screen's object list [7d5ac] against the menu world's objects */
+{
+    static int on = -1; if (on < 0) on = getenv("S2MENUOBJPROBE") != 0; if (!on) return;
+    static uint32_t last; extern uint32_t host_ticks_ms(void); uint32_t tm = host_ticks_ms(); if (tm - last < 1500) return; last = tm;
+    uint32_t ol = (uint32_t)g32(va_to_lin_pub(0x7d5ac)); int nl = 0, nm = 0; static uint32_t lw[512];
+    if (ol != 0xffffffffu && okl(ol, 4)) for (int i = 0; i < 2000 && nl < 512; i++) { uint32_t w = (uint32_t)g32(ol + 4 * (uint32_t)i); if (!w) break; if (w & 0x40000000u) continue; lw[nl++] = w; }
+    static uint8_t inl[8192]; memset(inl, 0, sizeof inl);
+    for (int o = 0; o < nobj3 && o < 8192; o++) for (int k = 0; k < nl; k++) if (lw[k] == oaddr[o]) { inl[o] = 1; nm++; break; }
+    char b[600]; int bl = 0; b[0] = 0; static uint8_t seen[8192];
+    for (long t = 0; t < ntri3 && bl < 540; t++) { int mi = world_tri_mat(t), o = world_tri_obj(t); if (mi >= 30 && mi <= 53 && o < 8192 && !seen[o]) { seen[o] = 1; bl += snprintf(b + bl, sizeof b - bl, " o%d(%x,m%d,%s)", o, oaddr[o], mi, inl[o] ? "in" : "out"); } }
+    memset(seen, 0, sizeof seen);
+    {   /* union of every cell's visible-cell list */
+        static uint8_t U[8192]; memset(U, 0, sizeof U); uint32_t tab = (uint32_t)g32(va_to_lin_pub(0x133710)); int ncell = 0, nlist = 0;
+        char cb[400]; int cl = 0; cb[0] = 0;
+        for (int zz = 0; zz < 256; zz++) { uint32_t row = (uint32_t)g32(tab + 4u * (uint32_t)zz); if (row == 0xffffffffu || !okl(row, 1024)) continue;
+            for (int xx = 0; xx < 256; xx++) { uint32_t ent = (uint32_t)g32(row + 4u * (uint32_t)xx); if (ent == 0xffffffffu || !okl(ent, 0x28)) continue; ncell++;
+                int32_t cnt = g32(ent + 0x24); uint32_t lst = (uint32_t)g32(ent + 0x10); if (cnt <= 0 || cnt > 65536 || !okl(lst, 4u * (uint32_t)cnt)) continue; nlist++;
+                if (cl < 360) cl += snprintf(cb + cl, sizeof cb - cl, " %d,%d:%d", zz, xx, cnt);
+                for (int32_t i = 0; i < cnt; i++) { uint32_t k = (uint32_t)g32(lst + 4u * (uint32_t)i), kz = k >> 16, kx = k & 0xffff; if (kz < 256 && kx < 256) { uint32_t bb = kz << 8 | kx; U[bb >> 3] |= (uint8_t)(1u << (bb & 7)); } } } }
+        char ob[600]; int ol2 = 0; ob[0] = 0; static uint8_t sc[8192];
+        for (long t = 0; t < ntri3 && ol2 < 560; t++) { int o = world_tri_obj(t), ce = world_tri_cell(t); if (o < 8192 && !sc[o]) { sc[o] = 1; ol2 += snprintf(ob + ol2, sizeof ob - ol2, " o%d:%d,%d%s", o, ce >> 8, ce & 255, (U[ce >> 3] >> (ce & 7) & 1) ? "" : "!"); } }
+        memset(sc, 0, sizeof sc);
+        LOG("menu obj probe: %d cells, %d with lists:%s | objects (cell, ! = in no list):%s", ncell, nlist, cb, ob); }
+    for (int mm = 30; mm <= 31; mm++) { float u0 = 1e9f, u1 = -1e9f, v0 = 1e9f, v1 = -1e9f, y0 = 1e9f, y1 = -1e9f; int nt = 0;
+        for (long t = 0; t < ntri3; t++) if (world_tri_mat(t) == mm) { nt++; for (int j = 0; j < 3; j++) { const float *p = world_tri_vert5(t, j);
+            if (p[3] < u0) u0 = p[3]; if (p[3] > u1) u1 = p[3]; if (p[4] < v0) v0 = p[4]; if (p[4] > v1) v1 = p[4]; if (p[1] < y0) y0 = p[1]; if (p[1] > y1) y1 = p[1]; } }
+        LOG("menu obj probe: material %d: %d triangles, u %.3f..%.3f v %.3f..%.3f y %.0f..%.0f", mm, nt, u0, u1, v0, v1, y0, y1); }
+    LOG("menu obj probe: list [7d5ac] %08x: %d objects, %d of %d world objects in it; pink/face objects:%s", ol, nl, nm, nobj3, b);
+}
 static void nr3_draw_world(void)
 {
     float M[16]; NrCam c;
@@ -1198,6 +1650,14 @@ static void nr3_draw_world(void)
     if (rt_range < 0) { const char *e = getenv("S2SHADOWRANGE"); rt_range = e ? (float)atof(e) : 9000.0f; LOG("shadows: world casters out of view within %.0f units (S2SHADOWRANGE)", rt_range); }
     sky_frame_reset();   /* SK2: the dome was drawn at the game's first sky quad (sky_quad) */
     nr4_vis(&c);
+    nr3_mats_animate();
+    if (nr3_menu_world) { menu_obj_probe(); nr3_mats_refresh();
+        /* the game never clears the screen in its rooms (4 clears in 10 s): through a window (keyed wall texels) the old
+         * picture of an earlier screen stayed (user 2026-12-20: "fenêtres sur les murs au fond", a pink rectangle). The
+         * native room starts on a dark exterior. env S2MENUCLEAR=0: as the game. */
+        static int mc = -1; if (mc < 0) { const char *e = getenv("S2MENUCLEAR"); mc = e ? atoi(e) : 1; }
+        if (mc && have_tmpl[0]) render->clear(0xff0c0e10u, 0xffff, 1, 0, &tmpl[0]); }
+    pick_report();
     float farw = far_env == 0 ? 1e30f : far_env > 0 ? far_env : (float)-far_now * nr4_k;
     float fogs = (fog_follow_on && view_scale_now > 1.01f ? view_scale_now : 1.0f) * nr4_k;
     for (long i = 0; i < ntri3;) {
@@ -1207,6 +1667,9 @@ static void nr3_draw_world(void)
         if (mat_tex[mi] < 0) { i = e; continue; }
         RState s = tmpl[0];
         s.tex = mat_tex[mi]; s.tex_fmt = 10; s.cull = 0;
+        { static int alt = -1; static unsigned fr; static long lastt; if (alt < 0) { const char *e = getenv("S2NR3CLAMPALT"); alt = e && atoi(e); }   /* test: CLAMP on odd frames only */
+          if (i == 0 && alt) fr++;
+          if (nr3_clamp > 0 && mat_inside[mi] && (!alt || (fr & 1))) { s.clamp_s = 1; s.clamp_t = 1; } (void)lastt; }
         s.depth_mode = 2; s.depth_func = 3; s.depth_mask = 1; s.depth_bias = 0;
         s.chroma_on = (uint8_t)k; if (k) s.chroma_rgb = mat_key[mi];
         int fog = (s.fog_mode & 3) == 1;
@@ -1217,7 +1680,8 @@ static void nr3_draw_world(void)
             if (!nr4_cell_on(world_tri_cell(t))) { st_hidden++; nr3_rt_extra(&s, t, M, &c); continue; }
             const float *p0 = world_tri_vert5(t, 0);
             float dot = tnorm[t][0] * (c.fpos[0] - p0[0]) + tnorm[t][1] * (c.fpos[1] - p0[1]) + tnorm[t][2] * (c.fpos[2] - p0[2]);
-            if (dot * front_sign <= 0) { st_culled++; nr3_rt_extra(&s, t, M, &c); continue; }
+            { static int nc = -1; if (nc < 0) nc = getenv("S2NR3NOCULL") != 0;   /* test: back faces drawn too */
+              if (dot * front_sign <= 0 && !nc) { st_culled++; nr3_rt_extra(&s, t, M, &c); continue; } }
             float P[3][6]; int nin = 0, allfar = 1;
             for (int j = 0; j < 3; j++) {
                 const float *p = world_tri_vert5(t, j);
@@ -1227,6 +1691,12 @@ static void nr3_draw_world(void)
                 if (P[j][2] < farw) allfar = 0;
             }
             if (!nin || allfar) { if (!nin) nr3_rt_extra(&s, t, M, &c); continue; }
+            if (nin == 3 && pick_on) {   /* debug S2PICK=x,y: the nearest drawn world triangle under a screen point */
+                float ax = P[0][0] / P[0][2], ay = P[0][1] / P[0][2], bx = P[1][0] / P[1][2], by = P[1][1] / P[1][2], cx2 = P[2][0] / P[2][2], cy2 = P[2][1] / P[2][2];
+                float d1 = (pick_x - bx) * (ay - by) - (ax - bx) * (pick_y - by), d2 = (pick_x - cx2) * (by - cy2) - (bx - cx2) * (pick_y - cy2), d3 = (pick_x - ax) * (cy2 - ay) - (cx2 - ax) * (pick_y - ay);
+                int neg = d1 < 0 || d2 < 0 || d3 < 0, pos = d1 > 0 || d2 > 0 || d3 > 0; float zz = (P[0][2] + P[1][2] + P[2][2]) / 3;
+                if (!(neg && pos) && pick_n < 8) { pick_all[pick_n] = t; pick_allz[pick_n++] = zz; }
+                if (!(neg && pos) && zz < pick_z) { pick_z = zz; pick_t = t; } }
             if (nin == 3) {
                 int ox = 0, oX = 0, oy = 0, oY = 0;
                 for (int j = 0; j < 3; j++) { float x = P[j][0] / P[j][2], y = P[j][1] / P[j][2]; ox += x < 0; oX += x > 640; oy += y < 0; oY += y > 480; }
@@ -1261,11 +1731,28 @@ static void nr3_draw_world(void)
 int nr3_tri(const RState *st, const RVertex *v)
 {
     nr3_tri_car = 0;
-    if (!nr3_ready) return 0;
+    if (!nr3_ready) {   /* menus: the native car replaces the game's; the template from an opaque menu triangle if no race gave one yet */
+        { static int pr = -1; if (pr < 0) { const char *e = getenv("S2MENUSKYPROBE"); pr = e ? atoi(e) : 0; }
+          if (pr > 0) { static int seen[64], ns; int t = st->tex, k = 0; while (k < ns && seen[k] != t) k++;
+            if (k == ns && ns < 64) { seen[ns++] = t; LOG("menusky probe: tex %d hash %08x oow %.4f %.4f %.4f xy %.0f,%.0f %.0f,%.0f %.0f,%.0f seen3d %d", t, t >= 0 && nr_tex_hash ? (unsigned)nr_tex_hash(t) : 0u, v[0].oow, v[1].oow, v[2].oow, v[0].x, v[0].y, v[1].x, v[1].y, v[2].x, v[2].y, menu_bg_seen3d); } } }
+        if (st->tex >= 0 && !nc3_cur_tag && v[0].oow >= 0.999f && v[1].oow >= 0.999f && v[2].oow >= 0.999f) {   /* 2D only: a 3D room (championship garage) is no backdrop: its walls tinted everything (user 2026-12-20) */   /* (not a car) the background: 2D picture (Arcade) or a far full-screen 3D quad (car selection): the texture covering the most screen */
+            double a = 0.5 * ((v[1].x - v[0].x) * (v[2].y - v[0].y) - (v[2].x - v[0].x) * (v[1].y - v[0].y)); if (a < 0) a = -a;
+            if (a < 15000) goto nobg;   /* only big triangles (background quads; the world before a race starts is small triangles) */
+            int k = 0; while (k < menu_bg_n && menu_bg_cand[k] != st->tex) k++;
+            if (k == menu_bg_n && k < 32) { menu_bg_cand[k] = st->tex; menu_bg_area[k] = 0; menu_bg_n++; }
+            if (k < 32) menu_bg_area[k] += a; }
+        nobg:
+        if (!have_tmpl[0] && st->blend_src == 4 && st->blend_dst == 0 && !st->chroma_on && st->tex >= 0) { tmpl[0] = *st; have_tmpl[0] = 1; }
+        static int keep = -1; if (keep < 0) keep = getenv("S2NC3MENUKEEP") != 0;   /* test: both cars (projection check) */
+        if (nc3_menu_obj && nc3_drop && nc3_cur_tag && !keep) {
+            if (nc3_glass_kept && (nc3_is_glass(v) || (nr_tex_hash && st->tex >= 0 && nr_tex_hash(st->tex) == nc3_glass))) return 3;
+            return 1; }
+        return 0;
+    }
     { int sky_quad(const RState *, const RVertex *); if (sky_quad(st, v)) return 1; }   /* SK2: the game's sky quads, replaced by the dome */
     for (int j = 0; j < 3; j++) if (!(v[j].oow > 1e-7f) || v[j].oow >= 0.999f) return 0;
     for (int j = 0; j < 3; j++) { float w = 1.0f / v[j].oow; if (w > maxw_cur) maxw_cur = w; }
-    if (!nr3_drawn) { nr3_drawn = 1; if (have_tmpl[0]) { nr3_draw_world(); nr3_native = 1; } }
+    if (!nr3_drawn && NR3_WORLD_SHOWN) { nr3_drawn = 1; if (have_tmpl[0]) { nr3_draw_world(); nr3_native = 1; if (nr3_menu_world) menu_scene_cars_draw(); } }
     int opaque = st->blend_src == 4 && st->blend_dst == 0;
     nr3_tri_car = nr3_native && nr3_cur_car && opaque;
     nc3p_tri(st, v);
@@ -1601,7 +2088,25 @@ int nr_sky_dxr(float o[12])
     static float light = -1; if (light < 0) { const char *e = getenv("S2SKYLIGHT"); light = e ? (float)atof(e) : 0.5f; LOG("sky: ray-traced misses sample the dome, sky light %.2f (S2SKYLIGHT)", light); }
     for (int i = 0; i < 12; i++) o[i] = 0;
     if (nr_fm_ok) for (int i = 0; i < 3; i++) o[i] = -nr_fm_draw[3 + i];   /* world up in camera space, always (SK4 roof test of the sun shadows) */
+    if (nr3_ready && nr3_menu_world) {   /* a menu room drawn natively: rays see the room (static world); a miss = neutral grey */
+        uint32_t t = 0xfffffffdu; memcpy(&o[5], &t, 4); o[3] = 0; o[4] = 100; o[6] = 0; o[7] = 1; o[8] = o[9] = o[10] = 0.25f; return 1; }
     if (sky_on && nr3_on && nr3_ready && sky_live <= 0) { o[7] = 2; return 1; }   /* a race on a track without sky (map07, all tunnel): misses are dark */
+    if (!nr3_ready && sky_live <= 0) {   /* menus (no sky dome drawn): the background picture (the texture covering the most screen); env S2MENUSKY=0: none */
+        static int ms = -1; if (ms < 0) { const char *e = getenv("S2MENUSKY"); ms = e ? atoi(e) : 1; }
+        int best = -1; double ba = 0; for (int k = 0; k < menu_bg_n; k++) if (menu_bg_area[k] > ba) { ba = menu_bg_area[k]; best = menu_bg_cand[k]; }
+        static int empty; if (menu_bg_n) { empty = 0; menu_bg_tex = ba > 20000 ? best : -1; } else if (++empty > 8) menu_bg_tex = -1;   /* nothing counted since the last call (several calls a frame): keep; none: the LFB picture (render_d3d12.c, sentinel) */
+        { static int lb = -2; if (best != lb && menu_bg_n) { lb = best; char ls[400]; int ln = 0;
+            for (int k = 0; k < menu_bg_n && ln < 360; k++) ln += snprintf(ls + ln, sizeof ls - (size_t)ln, " tex %d hash %08x area %.0f;", menu_bg_cand[k], nr_tex_hash ? (unsigned)nr_tex_hash(menu_bg_cand[k]) : 0u, menu_bg_area[k]);
+            LOG("sky: menu background candidates:%s", ls); } }
+        menu_bg_n = 0; menu_bg_seen3d = 0;
+        scene_frame_end();
+        if (!ms || !nr_fm_ok) return 0;
+        { static int lt = -2; if (lt != menu_bg_tex) { lt = menu_bg_tex; LOG("sky: menu reflections see the background picture (texture %d, S2MENUSKY)", menu_bg_tex); } }
+        uint32_t t = garage_seen ? 0xfffffffdu : menu_bg_tex >= 0 ? (uint32_t)menu_bg_tex : 0xfffffffeu; memcpy(&o[5], &t, 4);   /* garage: the rays see the room; a miss = neutral grey */ o[3] = 0; o[4] = 100; o[6] = 0; o[7] = 1;   /* no sky-light tint; horizon 100 = the shader's menu mapping */
+        o[8] = o[9] = o[10] = 0.25f;   /* (no background pixel found, e.g. the 3D garage: neutral grey) */
+        return 1;
+    }
+    menu_bg_n = 0;   /* (race: menu background candidates not used) */
     if (sky_live <= 0 || !sky_on || sky_tex < 0) return 0;
     sky_live--;
     NrCam c; if (!nr_cam_read(&c)) return 0;
@@ -1630,7 +2135,7 @@ float sun_shadow_fade(void)
     static long nt, ntun; static uint32_t key_seen; static int auto_off;   /* a track mostly in tunnels (map07): sun shadows off by itself */
     if (key_seen != sky_key) { key_seen = sky_key; nt = ntun = 0; auto_off = 0; }
     if (!auto_off && nt < 100000) { nt++; ntun += cam_tunnel_now; if (nt == 750 && ntun > nt * 6 / 10) { auto_off = 1; LOG("sky: picture %08x: the car was in a tunnel %ld %% of the first 15 s: sun shadows off on this track", sky_key, 100 * ntun / nt); } }
-    float target = (sun_noshadow || auto_off || cam_tunnel_now) ? 0.0f : 1.0f;
+    float target = (sun_noshadow || auto_off || cam_tunnel_now || nr3_menu_world) ? 0.0f : 1.0f;   /* menu worlds are rooms: no sun (user: shadows floating on the walls) */
     float step = dt / 0.3f; k += target > k ? (k + step > target ? target - k : step) : (k - step < target ? target - k : -step);
     return k;
 }

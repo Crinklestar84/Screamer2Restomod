@@ -116,6 +116,43 @@ static uint32_t texel(const uint8_t *p, int fmt)
     return al << 24 | r << 16 | g << 8 | b;
 }
 
+/* used part of a texture box (user 2026-12-20, green line at the top of two garage walls): a 128x8 picture sits in a
+ * 128x16 box (the nearest Glide shape) whose other half holds the next picture; the game's texture coordinates stay in
+ * the used part, but bilinear filtering at its edge mixed in the next picture's first row. worlddump.c tells (from the
+ * record's s / t scale) which part is used; the copy for the GPU repeats the used part's edge rows / columns into the
+ * rest of the box (texture memory itself is not changed). Downloads note source pointer -> address to find the box. */
+typedef struct { const uint8_t *src; uint32_t addr; } DlNote;
+static DlNote dl_note_tab[1024];
+static struct { uint32_t addr; int w, h, fmt, uw, uh; uint32_t hash; } tex_used[64]; static int tex_used_n;
+/* the picture a note is about (user 2026-12-21, "mauvaises textures" in the Time Attack 3D maps and the championship cards):
+ * menus load other pictures at the same texture memory address with the same shape; the note of a world texture then cropped
+ * them and repeated their edge rows (streaks). A note now holds its picture's hash and applies only to that picture. */
+static uint32_t tex_hash(const uint8_t *p, size_t n) { uint32_t h = 2166136261u; for (size_t i = 0; i < n; i += 7) h = (h ^ p[i]) * 16777619u; return h ^ (uint32_t)n; }
+static unsigned dl_slot(const uint8_t *p) { return (unsigned)(((uintptr_t)p >> 3) * 2654435761u) & 1023; }
+static void tex_invalidate(uint32_t lo, uint32_t hi);
+void glide_tex_used(const uint8_t *src, int w, int h, int fmt, int uw, int uh)
+{
+    DlNote *d = &dl_note_tab[dl_slot(src)]; if (d->src != src) return;
+    uint32_t hs = tex_hash(src, (size_t)w * h * (fmt >= 8 ? 2 : 1));
+    for (int i = 0; i < tex_used_n; i++) if (tex_used[i].addr == d->addr && tex_used[i].w == w && tex_used[i].h == h && tex_used[i].fmt == fmt && tex_used[i].hash == hs) { tex_used[i].uw = uw; tex_used[i].uh = uh; return; }
+    int i = tex_used_n < 64 ? tex_used_n++ : (int)(d->addr % 64);
+    tex_used[i].addr = d->addr; tex_used[i].w = w; tex_used[i].h = h; tex_used[i].fmt = fmt; tex_used[i].uw = uw; tex_used[i].uh = uh; tex_used[i].hash = hs;
+    tex_invalidate(d->addr, d->addr + (uint32_t)(w * h * (fmt >= 8 ? 2 : 1)));
+}
+static void tex_used_fill(uint32_t *buf, uint32_t addr, int w, int h, int fmt)
+{
+    static int on = -1; if (on < 0) { const char *e = getenv("S2TEXEDGE"); on = e ? atoi(e) : 1; }
+    if (!on) return;
+    for (int i = 0; i < tex_used_n; i++) {
+        if (tex_used[i].addr != addr || tex_used[i].w != w || tex_used[i].h != h || tex_used[i].fmt != fmt) continue;
+        {   size_t n = (size_t)w * h * (fmt >= 8 ? 2 : 1); uint32_t a = addr & (uint32_t)(sizeof tmu_mem - 1);
+            if (a + n > sizeof tmu_mem || tex_hash(tmu_mem + a, n) != tex_used[i].hash) continue; }   /* another picture there now */
+        int uw = tex_used[i].uw, uh = tex_used[i].uh;
+        for (int y = uh; y < h; y++) memcpy(buf + (size_t)y * w, buf + (size_t)(y < (uh + h) / 2 ? uh - 1 : 0) * w, 4 * (size_t)w);   /* below: last row, then the first (wrap) */
+        for (int y = 0; y < h; y++) for (int x = uw; x < w; x++) buf[y * w + x] = buf[y * w + (x < (uw + w) / 2 ? uw - 1 : 0)];
+        return;
+    }
+}
 /* texture cache: key = source description + generations */
 typedef struct { TexSrc src; uint64_t pal_hash; uint32_t pal_gen, mem_gen; int handle; uint32_t used; uint32_t lo, hi; } TexCache;
 #define TEXCACHE 512
@@ -137,6 +174,7 @@ static int texture_for(const TexSrc *s)
         if ((s->addr & (sizeof tmu_mem - 1)) + (i + 1) * bpp > sizeof tmu_mem) { buf[i] = 0; continue; }
         buf[i] = texel(src + i * bpp, s->format);
     }
+    tex_used_fill(buf, s->addr, w, h, s->format);
     /* bleed colour into fully transparent texels so bilinear filtering does
      * not drag a dark halo around alpha-tested/blended sprites (trees, birds) */
     {
@@ -329,6 +367,10 @@ static SpVert *splist; static int nsplist;
 typedef struct { float x, y, nx, ny; } ClipC;
 static ClipC clipc[4096]; static int nclipc;
 static float recent[24][2]; static int nrecent;
+/* the game's screen centre measured from the projected-vertex log (screen y - y * 256 / d), per frame: the menus project
+ * around another centre than the race (nrcam.c nr_view); mode 0 only (y * 256 / d) */
+static double spc_sum[2]; static long spc_n[2];
+double glide_centre_x = 319, glide_centre_y = 260; long glide_centre_n;
 static void subpix_ingest(void)
 {
     if (!sph) { sph = calloc(SPH, sizeof *sph); splist = malloc(SPLIST_MAX * sizeof *splist); if (!sph || !splist) { subpix_ok = 0; return; } }
@@ -344,6 +386,7 @@ static void subpix_ingest(void)
         int32_t X = (int32_t)X2 + 0x13f0000;
         int32_t Y = (int32_t)((uint32_t)y * (uint32_t)q);
         Y = mode ? Y >> 16 : Y >> 15;
+        if (!mode) { spc_sum[0] += (double)(int16_t)key - 256.0 * y / d; spc_sum[1] += (double)(int16_t)(key >> 16) - 256.0 * x / d; spc_n[0]++; } else spc_n[1]++;
         float dx = (float)(319.0 + 256.0 * x / d - (double)(X >> 16));
         float dy = (float)((mode ? 128.0 : 256.0) * y / d - (double)Y);
         if (!(dx > -4.f && dx < 4.f && dy > -4.f && dy < 4.f)) { sp_rej++; continue; }
@@ -400,6 +443,8 @@ static void subpix_frame(void)
     sp_tot = sp_grid = sp_hit = sp_rej = sp_full = sp_clip = sp_clipok = 0;
     if (getenv("S2SUBALT")) subpix_on ^= 1;
     *(uint32_t *)LIN(SUBPIX_BUF) = SUBPIX_BUF + 16; sp_read = SUBPIX_BUF + 16; nsplist = 0; nclipc = 0;
+    if (spc_n[0] >= 30 && spc_n[1] == 0) { glide_centre_y = spc_sum[0] / spc_n[0]; glide_centre_x = spc_sum[1] / spc_n[0]; glide_centre_n = spc_n[0]; } else glide_centre_n = 0;
+    spc_sum[0] = spc_sum[1] = 0; spc_n[0] = spc_n[1] = 0;
     if (++sp_gen == 0) sp_gen = 1;
 }
 static int subpix_lookup(float x, float y, float *dx, float *dy)
@@ -482,6 +527,90 @@ static void prepare_state(void)
     if (cur_tex_valid) { st.tex = texture_for(&cur_tex); st.tex_fmt = cur_tex.format; }
 }
 
+/* a picture of the port drawn among the game's 2D sprites (phys_c.c: the Screamer 1 track cards of the Arcade
+ * track list): texture tex (render->texture_create, ARGB) over the game rectangle x0, y0, w, h (640 x 480), colour
+ * scaled by bright, blended by its alpha, no depth */
+void glide_card_quad(int tex, float x0, float y0, float w, float h, float bright)
+{
+    if (tex < 0) return;
+    RState s = st;
+    s.tex = tex; s.tex_fmt = 10;
+    s.cc_func = 3; s.cc_fac = 1; s.cc_loc = 0; s.cc_oth = 1; s.cc_inv = 0;     /* texture x iterated */
+    s.ac_func = 3; s.ac_fac = 2; s.ac_loc = 0; s.ac_oth = 1; s.ac_inv = 0;
+    s.tc_rgb_func = 1; s.tc_rgb_fac = 0; s.tc_a_func = 1; s.tc_a_fac = 0; s.tc_rgb_inv = 0; s.tc_a_inv = 0;
+    s.blend_src = 1; s.blend_dst = 5; s.blend_asrc = 0; s.blend_adst = 0;
+    s.depth_mode = 0; s.depth_func = 7; s.depth_mask = 0; s.color_mask = 1; s.alpha_test_func = 7;
+    s.chroma_on = 0; s.fog_mode = 0; s.cull = 0; s.clamp_s = s.clamp_t = 1; s.filter_min = s.filter_mag = 1; s.mipmap = 0; s.depth_bias = 0;
+    float c = bright * 255.0f; if (c > 255) c = 255;
+    RVertex v[6]; float X[4] = { x0, x0 + w, x0 + w, x0 }, Y[4] = { y0, y0, y0 + h, y0 + h }, U[4] = { 0, 1, 1, 0 }, V[4] = { 0, 0, 1, 1 };
+    static const int ix[6] = { 0, 1, 2, 0, 2, 3 };
+    for (int i = 0; i < 6; i++) { int k = ix[i]; v[i].x = X[k]; v[i].y = Y[k]; v[i].ooz = 0; v[i].oow = 1; v[i].r = v[i].g = v[i].b = c; v[i].a = 255; v[i].sow = U[k]; v[i].tow = V[k]; }
+    render->triangles(&s, v, 6);
+}
+/* a small 3D model among the game's 2D sprites (phys_c.c: the Screamer 1 track previews of the Time Attack list,
+ * tools/s1/s1_preview.py): ntri triangles of 9 floats (unit box, y up) + rgb, turned by yaw around the vertical,
+ * tilted by pitch, centred at cx, cy (640 x 480) with scale px per unit; painter's order (no depth buffer). */
+typedef struct { float z; int i; } MeshOrd;
+static float mesh_sin(float a) { double r = a; __asm__ volatile("fldl %1\n\tfsin\n\tfstpl %0" : "=m"(r) : "m"(r)); return (float)r; }
+void glide_mesh(const float *xyz, const uint8_t *rgb, int ntri, float cx, float cy, float scale, float yaw, float pitch, float bright)
+{
+    static MeshOrd *ord; static RVertex *vb; static int cap;
+    if (ntri <= 0) return;
+    if (ntri > cap) { free(ord); free(vb); cap = ntri; ord = malloc(sizeof *ord * (size_t)cap); vb = malloc(sizeof *vb * 3 * (size_t)cap); if (!ord || !vb) { cap = 0; return; } }
+    float cyw = mesh_sin(yaw + 1.5707963f), syw = mesh_sin(yaw), cp = mesh_sin(pitch + 1.5707963f), sp = mesh_sin(pitch);
+    float zmin = 1e30f, zmax = -1e30f;
+    for (int t = 0; t < ntri; t++) {
+        float zs = 0;
+        for (int k = 0; k < 3; k++) {
+            const float *p = xyz + 9 * t + 3 * k;
+            float x = p[0] * cyw - p[2] * syw, y = p[1], z = p[0] * syw + p[2] * cyw;
+            float y2 = y * cp - z * sp, z2 = y * sp + z * cp + 3.2f, f = scale * 3.2f / (z2 > 0.1f ? z2 : 0.1f);
+            RVertex *v = &vb[3 * t + k];
+            v->x = cx + x * f; v->y = cy - y2 * f; v->ooz = 0; v->oow = 1;
+            float c = bright; v->r = rgb[4 * t] * c; v->g = rgb[4 * t + 1] * c; v->b = rgb[4 * t + 2] * c; v->a = 255; v->sow = v->tow = 0;
+            if (v->r > 255) v->r = 255; if (v->g > 255) v->g = 255; if (v->b > 255) v->b = 255;
+            zs += z2;
+        }
+        ord[t].z = zs; ord[t].i = t; if (zs < zmin) zmin = zs; if (zs > zmax) zmax = zs;
+    }
+    /* back to front: counting sort on 4096 depth steps (far first) */
+    static int cnt[4097], *sorted_i; static int scap;
+    if (ntri > scap) { free(sorted_i); scap = ntri; sorted_i = malloc(sizeof *sorted_i * (size_t)scap); if (!sorted_i) { scap = 0; return; } }
+    memset(cnt, 0, sizeof cnt);
+    float qs = zmax > zmin ? 4095.0f / (zmax - zmin) : 0;
+    for (int t = 0; t < ntri; t++) { int q = 4095 - (int)((ord[t].z - zmin) * qs); ord[t].z = (float)q; cnt[q + 1]++; }
+    for (int q = 0; q < 4096; q++) cnt[q + 1] += cnt[q];
+    for (int t = 0; t < ntri; t++) sorted_i[cnt[(int)ord[t].z]++] = t;
+    for (int t = 0; t < ntri; t++) ord[t].i = sorted_i[t];
+    RState s = st;
+    s.tex = -1;
+    s.cc_func = 1; s.cc_fac = 0; s.cc_loc = 0; s.cc_oth = 0; s.cc_inv = 0;     /* iterated colour */
+    s.ac_func = 1; s.ac_fac = 0; s.ac_loc = 0; s.ac_oth = 0; s.ac_inv = 0;
+    s.blend_src = 1; s.blend_dst = 5; s.blend_asrc = 0; s.blend_adst = 0;   /* alpha 255: opaque, but kept out of the ray-traced scene like the cards */
+    s.depth_mode = 0; s.depth_func = 7; s.depth_mask = 0; s.color_mask = 1; s.alpha_test_func = 7;
+    s.chroma_on = 0; s.fog_mode = 0; s.cull = 0; s.depth_bias = 0;
+    static RVertex *out; static int ocap;
+    if (ntri > ocap) { free(out); ocap = ntri; out = malloc(sizeof *out * 3 * (size_t)ocap); if (!out) { ocap = 0; return; } }
+    for (int i = 0; i < ntri; i++) memcpy(out + 3 * i, vb + 3 * ord[i].i, 3 * sizeof *out);
+    for (int i = 0; i < ntri; i += 4096) render->triangles(&s, out + 3 * i, 3 * (ntri - i < 4096 ? ntri - i : 4096));
+}
+/* a 24 / 32-bit BMP as a texture (cached by the caller); -1 when missing */
+int glide_card_tex(const char *fn)
+{
+    int w, h; uint32_t *px = sky_bmp_load(fn, &w, &h);
+    if (!px) { LOG("card picture %s not found", fn); return -1; }
+    {   /* 32-bit BMP: keep its alpha (the card's rounded top) */
+        FILE *f = fopen(fn, "rb"); uint8_t hd[54];
+        if (f && fread(hd, 1, 54, f) == 54 && hd[28] == 32) { uint32_t off; int32_t hh; memcpy(&off, hd + 10, 4); memcpy(&hh, hd + 22, 4);
+            fseek(f, (long)off, SEEK_SET); uint8_t *row = malloc((size_t)w * 4);
+            for (int y = 0; y < h && row; y++) { if (fread(row, 1, (size_t)w * 4, f) != (size_t)w * 4) break;
+                uint32_t *d = px + (size_t)(hh > 0 ? h - 1 - y : y) * w; for (int x = 0; x < w; x++) d[x] = (d[x] & 0xffffffu) | (uint32_t)row[4 * x + 3] << 24; }
+            free(row); }
+        if (f) fclose(f); }
+    int t = render->texture_create(w, h, px); free(px);
+    LOG("card picture %s: %dx%d -> texture %d", fn, w, h, t);
+    return t;
+}
 /* debug (S2YDBG): keep this frame's triangles, dump them when the frame shows
  * the flat fill colour at (100,400) */
 typedef struct { float x[3], y[3], w[3]; int tex; uint8_t cc, ccl, cco; uint32_t cconst; } TriRec;
@@ -601,11 +730,17 @@ static uint32_t gBufferClear(const uint32_t *a)
 {
     prepare_state();
     if (ydbg > 0) { static uint32_t lastc = 1; if (a[0] != lastc) { lastc = a[0]; LOG("ydbg: clear colour %08x", a[0]); } }
+    { static int cl = -1; static long n; static uint32_t t0; if (cl < 0) cl = getenv("S2CLEARLOG") != 0;   /* debug: the game's clears */
+      if (cl) { extern uint32_t host_ticks_ms(void); uint32_t t = host_ticks_ms(); n++; if (t - t0 > 2000) { LOG("clear probe: %ld clears in %u ms, colour %08x depth %04x colour mask %d depth mask %d", n, t - t0, a[0], a[2], st.color_mask, st.depth_mask); n = 0; t0 = t; } } }
     render->clear(to_argb(a[0]), (uint16_t)a[2], st.color_mask, st.depth_mask, &st);
     return 0;
 }
+volatile uint32_t rc_real_swaps;   /* swaps of the game's own frames (not fluid display frames): rc_runtime.c */
 static uint32_t gBufferSwap(const uint32_t *a)
 {
+    { extern int rc_chk; if (rc_chk != 2) rc_real_swaps++; }
+    { static uint32_t seen[8]; static int n; uint32_t ra = a[-1]; extern int rc_chk; extern uint32_t rc_delta; uint32_t rc_delta_g = rc_delta; int k; for (k = 0; k < n; k++) if (seen[k] == ra) break;
+      if (k == n && n < 8) { seen[n++] = ra; LOG("glide: swap from %08x (LE %08x)%s", ra, ra - rc_delta_g, rc_chk == 2 ? " in a fluid display frame" : ""); } }
     { void world_dump_frame(void); world_dump_frame(); }   /* worlddump.c, env S2DUMPWORLD / remote "world" */
     { void nr_cam_frame(void); nr_cam_frame(); }           /* nrcam.c, remote "nr2" (NR2 camera probe) */
     if (getenv("S2SWAPBT") && (perf.frames == 800 || perf.frames == 801)) {
@@ -779,6 +914,7 @@ static void download_level(uint32_t addr, int lod, int large_lod, int small_lod,
     for (int l = large_lod; l < lod; l++) off += level_bytes(l, aspect, fmt);
     int w, h; lod_wh(lod, aspect, &w, &h);
     uint32_t n = (uint32_t)w * h * fmt_bpp(fmt);
+    if (lod == large_lod) { DlNote *d = &dl_note_tab[dl_slot(data)]; d->src = data; d->addr = addr; }
     if ((off & (sizeof tmu_mem - 1)) + n <= sizeof tmu_mem) {
         if (memcmp(tmu_mem + (off & (sizeof tmu_mem - 1)), data, n)) {
             memcpy(tmu_mem + (off & (sizeof tmu_mem - 1)), data, n);
@@ -862,6 +998,15 @@ static int lfb_use_sentinel;
 static int lfb_pipeline;
 static int lfb_clean;            /* buffer currently holds the 16-bit sentinel everywhere */
 static uint32_t lfb_caller(const uint32_t *a) { return a[-1]; }
+/* fluid display frames (rc_runtime.c): the read-back buffer the host fills on read locks is not in the undo log, so it is
+ * kept around the frame (the 480 rows the game uses), with the host flag that goes with it */
+void glide_fluid_keep(int restore)
+{
+    static uint8_t *b; static int clean; const size_t n = (size_t)LFB_STRIDE * 480;
+    if (!lfb_lin) return;
+    if (!restore) { if (!b) b = malloc(n); if (b) memcpy(b, LIN(lfb_lin), n); clean = lfb_clean; }
+    else if (b) { memcpy(LIN(lfb_lin), b, n); lfb_clean = clean; }
+}
 static uint32_t gLfbLock(const uint32_t *a)
 {
     perf.lfb_lock++;

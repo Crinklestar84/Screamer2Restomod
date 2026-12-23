@@ -773,7 +773,7 @@ void pad_hook(uint32_t esp)
 void frame_ticks_set(int n)
 {
     extern volatile uint32_t rc_frame_ticks;
-    if (n < 2) n = 2; if (n > 7) n = 7;
+    if (n < (getenv("S2FREEDT") ? 1 : 2)) n = getenv("S2FREEDT") ? 1 : 2; if (n > 7) n = 7;   /* 1 tick (100 Hz) only with the retromod free step (no 0.02 s floor) */
     rc_frame_ticks = (uint32_t)n;
     { extern volatile uint32_t rc_dt_cap; if (rc_dt_cap && rc_dt_cap < (uint32_t)n) rc_dt_cap = (uint32_t)n; }
     uint32_t lin = va_to_lin(0x519bc);

@@ -62,11 +62,12 @@ int rc_addr_ok(uint32_t a)
 /* ---- write log (undo) */
 typedef struct { uint32_t a; uint8_t n, old[4]; } WEnt;
 #define WMAX 16384
-static WEnt wl[WMAX]; static int nwl;
+#define WMAX_UNDO (1 << 22)   /* undo mode (rc_chk 2, fluid display frames): a whole render */
+static WEnt wl_test[WMAX], *wl = wl_test; static int nwl, wmax = WMAX;
 int rc_wlog(uint32_t a, int n)
 {
     if (!rc_addr_ok(a)) { rc_fault = 1; return 0; }
-    if (nwl >= WMAX) { rc_fault = 3; return 0; }
+    if (nwl >= wmax) { rc_fault = 3; return 0; }
     WEnt *e = &wl[nwl++]; e->a = a; e->n = n; memcpy(e->old, MP(a), n);
     return 1;
 }
@@ -388,13 +389,13 @@ static uint32_t n_native_runs;
 #ifndef _WIN64
 void rc_native(RcCpu *c, int i)
 {
-    if (rc_chk) { rc_fault = 6; return; }      /* test mode: system effects cannot be undone */
+    if (rc_chk & 1) { rc_fault = 6; return; }      /* test mode: system effects cannot be undone */
     n_native_runs++;
     rc_guest_run(c, RC_NATIVE + i * 32, c->esp);
 }
 void rc_off_call(RcCpu *c, uint32_t eip)
 {
-    if (rc_chk) { rc_fault = 6; return; }      /* test mode: the original (or patched) code cannot be logged */
+    if (rc_chk & 1) { rc_fault = 6; return; }      /* test mode: the original (or patched) code cannot be logged */
     rc_guest_call(c, eip, c->esp);
 }
 #else   /* 64-bit host: no original code can run */
@@ -636,6 +637,175 @@ void rc_crash_info(void)
 
 #endif
 /* ---- dispatcher (rc_runtime.h) */
+/* ---- fluid display (docs: HANDOFF "Fluid mode plan"). The race loop waits for its frame ticks at 0x519ba (the
+ * comparison reads rc_wait_ticks, tools/s2rc.c). While it waits, extra display frames: the views 0x34a98 drawn again in
+ * undo mode (rc_chk 2: every guest write logged, then undone; IRQs held; host calls run), so the game state stays
+ * exactly that of the frame-wait mode (S2TICKS). env S2FLUID=1: F1, extra frames of the unchanged state;
+ * S2FLUIDHZ = display frames per second aimed at (default 120). */
+extern uint32_t rc_ret;
+int rc_fluid = -1; static uint64_t fl_next, fl_per, fl_last; static uint32_t fl_frames, fl_undone_max, fl_faults, fl_hcalls; static uint32_t n_host_calls;
+extern int s2_race_loop;
+/* F2: poses between the game's frames. At each new game frame (a real swap seen at the frame wait) the poses are
+ * kept: cars (count [0x151680], records 0x1396d8 stride 0xcc0: position int x3 at 0x4d8, angles 0x4e4 x3, wheel points
+ * 0x514 x12 floats, body roll / pitch 0xc0c / 0xc14, wheel heights int 0x5a4 + 0x70 w (+0, +0x14)) and the cameras
+ * ([0x1396cc] view, [0x1396d0] second player, [0x1396d4] mirror: position int x3 at +0x48, angles +0x54 x3). A display
+ * frame writes prev + (cur - prev) * a (mode 2, interpolation: one game frame late) or cur + (cur - prev) * a (mode 3,
+ * extrapolation), a = time since the game frame / its length, then draws the views WITHOUT moving the cameras
+ * (0x34a98 with eax 0: the camera step only projects). Jumps (a car reset, a camera cut or mode change) are not blended. */
+enum { PK_I, PK_F, PK_A };   /* int, float, angle (radians) */
+typedef struct { uint32_t off; uint8_t kind; } PField;
+static const PField car_f[] = { {0x4d8,PK_I},{0x4dc,PK_I},{0x4e0,PK_I},{0x4e4,PK_A},{0x4e8,PK_A},{0x4ec,PK_A},
+    {0x514,PK_F},{0x518,PK_F},{0x51c,PK_F},{0x520,PK_F},{0x524,PK_F},{0x528,PK_F},{0x52c,PK_F},{0x530,PK_F},{0x534,PK_F},{0x538,PK_F},{0x53c,PK_F},{0x540,PK_F},
+    {0xc0c,PK_F},{0xc14,PK_F},{0x5a4,PK_I},{0x5b8,PK_I},{0x614,PK_I},{0x628,PK_I},{0x684,PK_I},{0x698,PK_I},{0x6f4,PK_I},{0x708,PK_I} };
+static const PField cam_f[] = { {0x48,PK_I},{0x4c,PK_I},{0x50,PK_I},{0x54,PK_A},{0x58,PK_A},{0x5c,PK_A} };
+#define NCF ((int)(sizeof car_f / sizeof car_f[0]))
+#define NKF ((int)(sizeof cam_f / sizeof cam_f[0]))
+typedef struct { int ncar; uint32_t car[8][NCF]; uint32_t camp[3], cam[3][NKF], camid[3][3]; uint64_t t; } Poses;
+static Poses ps_prev, ps_cur; static int ps_n; static uint32_t ps_swaps, ps_carw, ps_carj, ps_camw, ps_camskip, ps_camj;
+static void poses_take(Poses *p)
+{
+    int n = (int)RD32(RA(0x151680)); if (n < 0) n = 0; if (n > 8) n = 8; p->ncar = n;
+    for (int i = 0; i < n; i++) for (int k = 0; k < NCF; k++) p->car[i][k] = RD32(RA(0x1396d8) + 0xcc0u * (uint32_t)i + car_f[k].off);
+    for (int v = 0; v < 3; v++) {
+        uint32_t cp = RD32(RA(0x1396cc) + 4u * (uint32_t)v); p->camp[v] = rc_addr_ok(cp) && rc_addr_ok(cp + 0xae4) ? cp : 0;
+        if (!p->camp[v]) continue;
+        for (int k = 0; k < NKF; k++) p->cam[v][k] = RD32(cp + cam_f[k].off);
+        p->camid[v][0] = RD32(cp + 0xae4); p->camid[v][1] = RD32(cp + 0x24); p->camid[v][2] = RD32(cp + 0xadc);
+    }
+}
+static uint32_t blend(uint8_t kind, uint32_t a, uint32_t b, double t, int extra, int *jump)
+{
+    double x, y, d;
+    if (kind == PK_I) { x = (int32_t)a; y = (int32_t)b; d = y - x; if (d > 6000 || d < -6000) { *jump = 1; return b; }
+        double r = extra ? y + d * t : x + d * t; return (uint32_t)(int32_t)(r < 0 ? r - 0.5 : r + 0.5); }
+    float fa, fb; memcpy(&fa, &a, 4); memcpy(&fb, &b, 4); x = fa; y = fb; d = y - x;
+    if (!(d == d)) return b;
+    if (kind == PK_A) { while (d > 3.14159265358979) d -= 6.28318530717959; while (d < -3.14159265358979) d += 6.28318530717959; if (d > 1.5 || d < -1.5) { *jump = 1; return b; } }
+    else if (d > 6000 || d < -6000) { *jump = 1; return b; }
+    float r = (float)(extra ? y + d * t : x + d * t); uint32_t u; memcpy(&u, &r, 4); return u;
+}
+static void poses_write(double t, int extra)   /* in undo mode: the writes are logged and undone with the frame */
+{
+    const Poses *a = &ps_prev, *b = &ps_cur;
+    if (a->ncar == b->ncar) for (int i = 0; i < b->ncar; i++) {
+        uint32_t v[NCF]; int jump = 0;
+        for (int k = 0; k < NCF; k++) v[k] = blend(car_f[k].kind, a->car[i][k], b->car[i][k], t, extra, &jump);
+        if (!jump) { ps_carw++; for (int k = 0; k < NCF; k++) WR32(RA(0x1396d8) + 0xcc0u * (uint32_t)i + car_f[k].off, v[k]); } else ps_carj++;
+    }
+    for (int w = 0; w < 3; w++) {
+        if (!b->camp[w]) continue;
+        if (a->camp[w] != b->camp[w] || memcmp(a->camid[w], b->camid[w], sizeof a->camid[w])) { ps_camskip++; continue; }
+        uint32_t v[NKF]; int jump = 0;
+        for (int k = 0; k < NKF; k++) v[k] = blend(cam_f[k].kind, a->cam[w][k], b->cam[w][k], t, extra, &jump);
+        if (!jump) { ps_camw++; for (int k = 0; k < NKF; k++) WR32(b->camp[w] + cam_f[k].off, v[k]); } else ps_camj++;
+        { static int nl; if (w == 0 && nl < 6 && t > 0.4 && t < 0.6) { nl++; LOG("fluid pose: t %.2f cam pos %d %d %d -> %d %d %d, yaw %08x -> %08x; car0 x %d -> %d",
+            t, (int32_t)a->cam[0][0], (int32_t)a->cam[0][1], (int32_t)a->cam[0][2], (int32_t)b->cam[0][0], (int32_t)b->cam[0][1], (int32_t)b->cam[0][2], a->cam[0][4], b->cam[0][4], (int32_t)a->car[0][0], (int32_t)b->car[0][0]); } }
+    }
+}
+static void fluid_frame(RcCpu *c, uint32_t esp)
+{
+    static WEnt *big;
+    if (!big) { big = malloc(sizeof(WEnt) * (size_t)WMAX_UNDO); if (!big) { rc_fluid = 0; return; } }
+    RcCpu save = *c; uint32_t ret = rc_ret;
+    /* env S2FLUIDVERIFY=N (test): every N-th display frame, the game data and the used heap (LFB left out) copied before
+     * and compared after the undo */
+    static int verify = -1; static uint8_t *vbuf; static uint32_t vn, vlfb; uint32_t r0 = RA(0x130000), r1 = RA(0x1a4ee0), h1 = 0;
+    if (verify < 0) { const char *e = getenv("S2FLUIDVERIFY"); verify = e ? atoi(e) : 0; }
+    int vnow = verify > 0 && ++vn % (uint32_t)verify == 0;
+    if (vnow) { extern uint32_t heap_used_top(void); h1 = heap_used_top(); vlfb = video.lfb_lin;
+        size_t need = (size_t)(r1 - r0) + (h1 - HEAP_BASE); static size_t cap; if (need > cap) { free(vbuf); vbuf = malloc(need); cap = need; }
+        memcpy(vbuf, MP(r0), r1 - r0); memcpy(vbuf + (r1 - r0), MP(HEAP_BASE), h1 - HEAP_BASE); }
+    static uint8_t fpu[512] __attribute__((aligned(16)));
+    __asm__ volatile("fxsave (%0)" :: "r"(fpu) : "memory");
+    extern void glide_fluid_keep(int restore); glide_fluid_keep(0);
+    wl = big; wmax = WMAX_UNDO; nwl = 0; rc_fault = 0; rc_budget = 0; rc_chk = 2;
+    c->esp = ((esp - 512) & ~15u) - 4; WR32(c->esp, 0);   /* return slot (the frame's own stack, below the waiting code's) */
+    c->eax = 1;
+    if (rc_fluid >= 2 && ps_n >= 2) {
+        double t = (double)(host_time_us() - ps_cur.t) / (10000.0 * (double)rc_frame_ticks); if (t < 0) t = 0; if (t > 1) t = 1;
+        poses_write(t, rc_fluid == 3); c->eax = 0;   /* the cameras placed here, not moved by the views */
+    }
+    RcFn f = rc_lookup(RA(0x34a98)); uint32_t hc0 = n_host_calls;
+    if (f) f(c);
+    /* then the frame end 0x56578 (it swaps the buffers), as the race loop does after the race frame */
+    { RcFn g = rc_lookup(RA(0x56578)); if (g && !rc_fault) { c->esp = ((esp - 512) & ~15u) - 4; WR32(c->esp, 0); g(c); } }
+    fl_hcalls += n_host_calls - hc0;
+    rc_chk = 0;
+    int fault = rc_fault;
+    for (int i = nwl; i-- > 0;) memcpy(MP(wl[i].a), wl[i].old, wl[i].n);
+    if ((uint32_t)nwl > fl_undone_max) fl_undone_max = (uint32_t)nwl;
+    wl = wl_test; wmax = WMAX; nwl = 0; rc_fault = 0;
+    glide_fluid_keep(1);
+    __asm__ volatile("fxrstor (%0)" :: "r"(fpu) : "memory");
+    *c = save; rc_ret = ret;
+    if (vnow) { uint32_t nd = 0, first = 0; const uint8_t *m = MP(r0);
+        for (uint32_t i = 0; i < r1 - r0; i++) if (m[i] != vbuf[i]) { if (!nd++) first = r0 + i; }
+        const uint8_t *hpm = MP(HEAP_BASE), *hv = vbuf + (r1 - r0);
+        for (uint32_t i = 0; i < h1 - HEAP_BASE; i++) { uint32_t a = HEAP_BASE + i; if (vlfb && a >= vlfb && a < vlfb + 0x400000u) { i += vlfb + 0x400000u - a - 1; continue; } if (hpm[i] != hv[i]) { if (!nd++) first = a; } }
+        static uint32_t nver, nbad; nver++; if (nd) nbad++;
+        if (nd || nver % 20 == 1) LOG("fluid verify %u: %u bytes differ after the undo (first at %08x), heap up to %08x; %u of %u checks differ", nver, nd, first, h1, nbad, nver); }
+    fl_frames++;
+    if (fault) { fl_faults++; if (fl_faults <= 5) LOG("fluid: display frame fault %d (undone)", fault); if (fl_faults >= 50) { LOG("fluid: too many faults, off"); rc_fluid = 0; } }
+}
+uint32_t rc_wait_ticks(RcCpu *c, uint32_t esp)
+{
+    if (rc_fluid < 0) {
+        const char *e = getenv("S2FLUID"); rc_fluid = e ? atoi(e) : 0;
+        const char *h = getenv("S2FLUIDHZ"); double hz = h ? atof(h) : 120.0; if (hz < 10) hz = 10;
+        fl_per = (uint64_t)(1e6 / hz);
+        if (rc_fluid) LOG("fluid: mode %d, %.0f display frames per second aimed at", rc_fluid, 1e6 / (double)fl_per);
+    }
+    { static int crc_on = -1; static uint32_t n;   /* env S2FLUIDCRC=1 (test): cars' state hash at each frame wait */
+      if (crc_on < 0) crc_on = getenv("S2FLUIDCRC") != NULL;
+      if (crc_on && s2_race_loop == 1 && !rc_chk) { uint64_t t = host_time_us();
+          if (t - fl_last > 3000) { uint32_t h = 2166136261u, hp = 2166136261u; const uint8_t *q = MP(RA(0x1396d8)); for (uint32_t i = 0; i < 8u * 0xcc0u; i++) h = (h ^ q[i]) * 16777619u;
+              for (uint32_t k = 0; k < 8; k++) for (uint32_t i = 0x4d8; i < 0x544; i++) hp = (hp ^ q[k * 0xcc0u + i]) * 16777619u;   /* positions, angles, wheel points */
+              LOG("fluid crc: frame %u pos %08x cars %08x", n++, hp, h); } } }
+    { static int on = -1; static uint32_t swaps; static double rt, next;   /* env S2AITRACE=1 (investigation): every 0.2 s of race time,
+       * per car: track distance 0x4bc, side 0x4c0, speed 0x2c, steering 0x660, pedals 0x1e8 / 0x1ec, on ground 0x510, flags */
+      extern volatile uint32_t rc_real_swaps;
+      if (on < 0) on = getenv("S2AITRACE") != NULL;
+      if (on && !rc_chk && rc_real_swaps != swaps) { swaps = rc_real_swaps;
+          if (s2_race_loop != 1) { rt = 0; next = 0; }
+          else { float dt; uint32_t u = RD32(RA(0x153d88)); memcpy(&dt, &u, 4); rt += dt;
+              if (rt >= next) { next += 0.2; char line[1400]; int o = snprintf(line, sizeof line, "ai: t %.2f dt %.3f", rt, dt);
+                  int n = (int)RD32(RA(0x151680)); if (n > 8) n = 8;
+                  for (int i = 0; i < n && o < 1300; i++) { uint32_t cb = RA(0x1396d8) + 0xcc0u * (uint32_t)i; float f[6]; uint32_t off[6] = { 0x4bc, 0x4c0, 0x2c, 0x660, 0x1e8, 0x1ec };
+                      for (int k = 0; k < 6; k++) { uint32_t w = RD32(cb + off[k]); memcpy(&f[k], &w, 4); }
+                      float g; uint32_t w = RD32(cb + 0x510); memcpy(&g, &w, 4);
+                      o += snprintf(line + o, sizeof line - (size_t)o, " | %d d%.0f s%.0f v%.0f st%.2f b%.2f a%.2f g%.2f f%x", i, f[0], f[1], f[2], f[3], f[4], f[5], g, RD32(cb + 0x4c) & 0xff); }
+                  LOG("%s", line); } } } }
+    if (rc_fluid && s2_race_loop == 1 && !rc_chk) {
+        uint64_t now = host_time_us();
+        { extern volatile uint32_t rc_real_swaps;
+          if (rc_real_swaps != ps_swaps) { ps_swaps = rc_real_swaps; ps_prev = ps_cur; poses_take(&ps_cur); ps_cur.t = now; if (ps_n < 2) ps_n++; } }
+        if (now >= fl_next) { fl_next = now + fl_per; fluid_frame(c, esp); }
+        { static uint64_t lastlog; static uint32_t lastn;
+          if (now - lastlog > 5000000u) { if (lastlog) LOG("fluid: %u display frames in 5 s, max %u writes undone, %u faults, %u host calls; poses: cars %u (jumps %u), cameras %u (jumps %u, cuts %u)", fl_frames - lastn, fl_undone_max, fl_faults, fl_hcalls, ps_carw, ps_carj, ps_camw, ps_camj, ps_camskip); fl_hcalls = ps_carw = ps_carj = ps_camw = ps_camj = ps_camskip = 0; lastlog = now; lastn = fl_frames; } }
+    }
+    if (s2_race_loop != 1) ps_n = 0;   /* a new race starts without blending */
+    {   /* RETROMOD S2FREEDT: in a race the loop does not wait for the 100 Hz ticks: the display's vsync paces it (any
+         * refresh rate); env S2MAXFPS=N caps it (for VRR / no vsync). Menus keep the original pacing. */
+        extern int free_dt(void); extern __declspec(dllimport) void __stdcall Sleep(unsigned long); static int on = -1; static double per; static uint64_t last;
+        if (on < 0) { const char *m = getenv("S2MAXFPS"); per = m && atof(m) > 0 ? 1e6 / atof(m) : 0; }
+        on = free_dt() == 1;   /* Ctrl+F9 switches it */
+        if (on && s2_race_loop == 1 && !rc_chk) {
+            double wait = per;
+            if ((RD8(RA(0x13fac0)) & 4) && RD32(RA(0x153af0)) && RD32(RA(0x153ae4))) {   /* replay playback: each step lasts its recorded dt */
+                uint32_t u = RD32(RD32(RA(0x153ae4)) + (RD32(RA(0x153af8)) << 5)); float d; memcpy(&d, &u, 4);
+                if (d > 0 && d < 0.3f && d * 1e6 > wait) wait = d * 1e6;
+            }
+            if (wait > 0) { uint64_t t; while ((t = host_time_us()) - last < (uint64_t)wait) { if ((uint64_t)wait - (t - last) > 2000) Sleep(1); } }
+            { static int hz = -1; static uint64_t nh; if (hz < 0) { const char *e = getenv("S2HITCHTEST"); hz = e ? atoi(e) : 0; }   /* test: a stall of N ms every 5 s */
+              if (hz > 0 && host_time_us() > nh) { if (nh) { LOG("hitch test: %d ms stall", hz); Sleep((unsigned long)hz); } nh = host_time_us() + 5000000u; } }
+            last = host_time_us();
+            fl_last = last; return 0;
+        }
+    }
+    fl_last = host_time_us();
+    return rc_frame_ticks;
+}
+
 /* the race loop 0x34768 in the generated code (public build: no hand version to say "in a race"): a wrapper marks it
  * for the controller (patches.c pad_in_race reads s2_race_loop), as the hand version does */
 static RcFn race_orig;
@@ -664,14 +834,13 @@ void rc_miss(uint32_t addr, uint32_t site_le)
     for (int i = 0; i < nmiss; i++) if (misses[i].le == le && misses[i].site == site_le) { misses[i].n++; return; }
     if (nmiss < 64) { misses[nmiss].le = le; misses[nmiss].site = site_le; misses[nmiss++].n = 1; }
     if (nmiss <= 64) LOG("rc: dispatch miss: target %08x (LE %08x) from LE %08x", addr, le, site_le);
-    if (rc_live && !rc_chk) { LOG("FATAL: rc: unexpected branch target %08x (LE %08x) at LE %08x in live mode", addr, le, site_le); host_exit(96); }
+    if (rc_live && !(rc_chk & 1)) { LOG("FATAL: rc: unexpected branch target %08x (LE %08x) at LE %08x in live mode", addr, le, site_le); host_exit(96); }
 }
 
 /* step 6: a call from C to a Glide thunk ("INT F4h ; RET n", glide_thunks.c)
  * goes straight to glide.c, without the exception. The x87 is saved around it
  * as in the exception handler (host code may use it; the game keeps values in it). */
 int glide_direct(uint32_t addr, uint32_t esp, uint32_t *eax, int *popn);
-static uint32_t n_host_calls;
 int rc_host_call(RcCpu *c, uint32_t addr)
 {
     if (addr < THUNK_BASE || addr >= THUNK_BASE + 0x10000) return 0;
@@ -692,7 +861,7 @@ uint32_t rc_n_host_calls(void) { return n_host_calls; }
 void rc_segld(uint32_t sel, uint32_t le)
 {
     extern uint16_t vseg[6]; uint32_t sel_base(uint16_t sel);
-    if (rc_chk) return;
+    if (rc_chk & 1) return;
     sel &= 0xffff; vseg[3] = (uint16_t)sel;
     if (sel && sel != 0x2b && sel != 0x23) {
         static uint32_t seen[32]; static int n; uint32_t b = sel_base((uint16_t)sel);
@@ -714,7 +883,7 @@ uint32_t rc_ret;
 void rc_badret(RcCpu *c, uint32_t expect, uint32_t le)
 {
     uint32_t to = rc_ret, top; memcpy(&top, LIN(c->esp), 4);
-    if (rc_chk) { rc_fault = 5; return; }
+    if (rc_chk & 1) { rc_fault = 5; return; }
     if (top != expect) {
         LOG("FATAL: rc: call at LE %08x returned to %08x (LE %08x), expected %08x; [esp] = %08x", le, to, to - rc_delta, expect, top);
         rc_fault = 5; host_exit(95);
@@ -732,7 +901,7 @@ void rc_badret(RcCpu *c, uint32_t expect, uint32_t le)
 void rc_hook(RcCpu *c, int id)
 {
     void subpix_log(uint32_t packed, uint32_t vtx, int mode); void pad_hook(uint32_t esp);
-    if (rc_chk) return;
+    if (rc_chk & 1) return;
     switch (id) {
     case 1: case 2: subpix_log(c->edx, c->esi, id - 1); break;
     case 3: pad_hook(c->esp); break;
@@ -743,7 +912,7 @@ void rc_hook(RcCpu *c, int id)
  * as the VEH would (rt_interrupt), with the x87 saved around it (host code may use it) */
 void rc_hostint(RcCpu *c, int vec)
 {
-    if (rc_chk) { rc_fault = 6; return; }
+    if (rc_chk & 1) { rc_fault = 6; return; }
     static uint8_t fx[512] __attribute__((aligned(16)));
     CPU h; memset(&h, 0, sizeof h);
     h.eax = c->eax; h.ebx = c->ebx; h.ecx = c->ecx; h.edx = c->edx; h.esi = c->esi; h.edi = c->edi; h.ebp = c->ebp; h.esp = c->esp;
@@ -760,7 +929,7 @@ int rc_addr_in_image(uint32_t addr) { return addr >= rt.img.lo && addr + 5 <= rt
 /* int3 in generated code (the game's debug breaks / error paths): the original would stop there too */
 void rc_trap(RcCpu *c, uint32_t le)
 {
-    if (rc_chk) { rc_fault = 6; return; }
+    if (rc_chk & 1) { rc_fault = 6; return; }
     LOG("FATAL: rc: int3 reached at LE %08x (eax=%08x ebx=%08x ecx=%08x edx=%08x)", le, c->eax, c->ebx, c->ecx, c->edx);
     rc_fault = 6; host_exit(92);
 }
@@ -769,7 +938,7 @@ void rc_trap(RcCpu *c, uint32_t le)
 void rc_ssld(uint32_t sel, uint32_t le)
 {
     uint32_t sel_base(uint16_t sel);
-    if (rc_chk) return;
+    if (rc_chk & 1) return;
     sel &= 0xffff;
     if (sel && sel != 0x2b && sel != 0x23 && sel_base((uint16_t)sel)) {
         static uint32_t seen[16]; static int n; int k;
@@ -790,7 +959,7 @@ void host_rc_vif(int on);
 uint32_t n_direct_int, n_direct_io;
 void rc_int(RcCpu *c, int vec, uint32_t next, uint32_t le)
 {
-    if (rc_chk) { rc_fault = 6; return; }      /* test mode: system effects cannot be undone */
+    if (rc_chk & 1) { rc_fault = 6; return; }      /* test mode: system effects cannot be undone */
     static uint8_t fx[8][512] __attribute__((aligned(16))); static int fxd;
     uint16_t gs_; __asm__ volatile("movw %%gs, %0" : "=r"(gs_));
     CPU h; memset(&h, 0, sizeof h);
@@ -812,7 +981,7 @@ void rc_int(RcCpu *c, int vec, uint32_t next, uint32_t le)
 }
 uint32_t rc_in(uint32_t port, int size)
 {
-    if (rc_chk) { rc_fault = 6; return 0; }
+    if (rc_chk & 1) { rc_fault = 6; return 0; }
     static uint8_t fx[512] __attribute__((aligned(16)));
     n_direct_io++;
     __asm__ volatile("fxsave (%0)" :: "r"(fx) : "memory");
@@ -822,7 +991,7 @@ uint32_t rc_in(uint32_t port, int size)
 }
 void rc_out(uint32_t port, uint32_t val, int size)
 {
-    if (rc_chk) { rc_fault = 6; return; }
+    if (rc_chk & 1) { rc_fault = 6; return; }
     static uint8_t fx[512] __attribute__((aligned(16)));
     n_direct_io++;
     __asm__ volatile("fxsave (%0)" :: "r"(fx) : "memory");
@@ -831,7 +1000,7 @@ void rc_out(uint32_t port, uint32_t val, int size)
     port_out((uint16_t)port, val, size); host_rc_port_done();
     __asm__ volatile("fxrstor (%0)" :: "r"(fx) : "memory");
 }
-void rc_vif(int on) { if (rc_chk) { rc_fault = 6; return; } host_rc_vif(on); }
+void rc_vif(int on) { if (rc_chk & 1) { rc_fault = 6; return; } host_rc_vif(on); }
 
 /* step 7d: segment registers of the game in generated code (software model). A selector is
  * "flat" (0x2b / 0x23, base 0) or a DOS/4GW selector, virtual (segemu.c vseg[]: the hardware
@@ -858,7 +1027,7 @@ uint32_t rc_sget(int s)
 }
 void rc_sset(int s, uint32_t v, uint32_t le)
 {
-    if (rc_chk) { rc_fault = 6; return; }      /* test mode: the segment state is not logged */
+    if (rc_chk & 1) { rc_fault = 6; return; }      /* test mode: the segment state is not logged */
     v &= 0xffff; vseg[s] = (uint16_t)v;
     /* a selector valid in the Windows GDT / LDT (flat, TEB 0x53...) loads for real, as the original
      * instruction would; a DOS/4GW selector (not in the LDT) would fault: virtual, hardware null */
@@ -938,7 +1107,7 @@ void **rc_sos_enter(void)
 void rc_sos_leave(void) { static int nofix = -1; if (nofix < 0) nofix = getenv("S2NOCTXFIX") != NULL; if (sos_n) { sos_n--; if (!nofix) hand_ctx_set(sos_ctx[sos_n]); } }
 void rc_de068(RcCpu *c)
 {
-    if (rc_chk) { rc_fault = 6; return; }
+    if (rc_chk & 1) { rc_fault = 6; return; }
     if (RD32(RA(SOS_FLAG_LE)) == 0) { rc_ret = RD32(c->esp); c->esp += 4; n_sos_ret++; return; }   /* `je -> ret` */
     if (sos_n && sos_hsp[sos_n - 1] == rc_host_sp) { n_sos_jump++; RC_LONGJMP(sos_jb[sos_n - 1]); }
     n_sos_orig++;                                  /* no C handler frame in this host-stack context: original */

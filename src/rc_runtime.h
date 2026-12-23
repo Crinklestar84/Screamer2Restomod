@@ -31,7 +31,8 @@ void rc_ticksite(uint32_t a);  /* game ticks (100 Hz) per frame at the frame wai
 static inline uint8_t *MP(uint32_t a) { return (uint8_t *)(uintptr_t)(RC_GBASE + (a < 0x10000u ? a + 0x0E000000u : a)); }
 
 /* differential test support (S2RCTEST): writes are logged so they can be undone */
-extern int rc_chk, rc_fault;
+extern int rc_chk, rc_fault;   /* rc_chk: 1 test mode (writes logged, system effects fault), 2 undo mode (writes logged and undone, host calls run: fluid display frames) */
+uint32_t rc_wait_ticks(RcCpu *c, uint32_t esp);   /* the frame wait 0x519ba (tools/s2rc.c): ticks per frame; fluid display frames while waiting */
 extern uint32_t rc_budget;
 int rc_wlog(uint32_t a, int n);           /* 0 = do not perform the write */
 int rc_addr_ok(uint32_t a);              /* address inside memory the runtime mapped */
@@ -232,9 +233,9 @@ static inline void rc_dispatch(RcCpu *c, uint32_t addr, uint32_t site_le)
     if (rc_addr_in_image(addr) && *MP(addr) == 0xe9) {             /* jmp rel32 thunk (patched lazy-binding slot): follow it */
         uint32_t t = addr + 5 + *(rc_u32 *)MP(addr + 1); fn = rc_lookup(t);
         if (fn) { fn(c); return; }
-        if (rc_live && !rc_chk && rc_host_call(c, t)) return;
+        if (rc_live && !(rc_chk & 1) && rc_host_call(c, t)) return;
     }
-    if (rc_live && !rc_chk) { if (!rc_host_call(c, addr)) rc_guest_call(c, addr, c->esp); }   /* host function, or original code returning through the slot at esp */
+    if (rc_live && !(rc_chk & 1)) { if (!rc_host_call(c, addr)) rc_guest_call(c, addr, c->esp); }   /* host function, or original code returning through the slot at esp */
     else rc_miss(addr, site_le);
 }
 
@@ -268,7 +269,7 @@ void rc_sgdt(uint32_t a);
 uint32_t rc_esbase(void);
 void rc_es_check(uint32_t le);
 extern uint16_t rc_game_es;
-#define RC_ESCHK(le) do { if (!rc_chk && rc_game_es != 0x2b) { rc_es_check(le); if (rc_fault) return; } } while (0)
+#define RC_ESCHK(le) do { if (!(rc_chk & 1) && rc_game_es != 0x2b) { rc_es_check(le); if (rc_fault) return; } } while (0)
 
 /* computed returns: a C `ret` records the popped address in rc_ret (so do rc_guest_call and
  * rc_host_call); after a call from C the caller checks it. A `push addr / ret` jump (e.g. the

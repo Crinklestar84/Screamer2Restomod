@@ -2,10 +2,9 @@
 build_win64/
 *.o
 *.log
-# generated from the user's game exe by tools/s2rc.c: never commit
+# work file of tools/s2rc.c (the converted code itself is src/rc_gen0.c .. rc_gen8.c)
 src/rc_gen.c
-# never in this repository: hand ports / lifted code derived from the game
-src/phys_c.c
+# never in this repository: code translated automatically from the game exe
 src/rc_lift_gen.c
 # game files and images: always the user's own copy
 *.exe

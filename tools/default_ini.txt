@@ -1,0 +1,37 @@
+# Screamer 2 Restomod settings. The port's menu (Insert key, or Back on the game pad) changes the most useful ones.
+# Put a # in front of a line to switch it off.
+renderer=d3d12
+fullscreen=1
+fps=144
+# physics=modern (smooth at any speed), 1996 (25 frames per second, as on the PCs of 1996), original (50 frames per second)
+physics=modern
+interp=0
+subpix=1
+growth=0
+halftex=1
+filter=0
+# internal resolution: 640x480 times this number
+scale=3
+deadzone=15
+curve=0
+gearswap=0
+viewdist=2
+fogfollow=1
+reflwin=80
+reflcar=25
+env S2ORIG=1
+env S2HALFTEX=1
+# ray tracing: reflections, shadows, sky light (3 = on, 0 = off; switched off by itself on a card without ray tracing)
+env S2DXR=3
+env S2REFLTEX=381232b5
+env S2REFLDARK=0.5
+env S2REFLWIN=0.8
+env S2SHADOW=0.5
+# the world and the cars drawn by the new renderer
+env S2NR3=1
+env S2NR4VIEW=4
+env S2NR4EXT=-1
+env S2NC3=1
+env S2NC3GLASS=3
+env S2SKY=1
+env S2WHEELR=1

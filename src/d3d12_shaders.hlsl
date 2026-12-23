@@ -304,6 +304,15 @@ float3 rt_sky(float3 rd)
     float3 rh = cross(U, fh); if (rh.x < 0) rh = -rh;              /* screen right (+x) side */
     float rel = atan2(dot(rd, rh), dot(rd, fh)), e = asin(clamp(dot(rd, U), -1.0, 1.0));
     float2 uv = float2(rsky.w + rel / 3.14159265, clamp(0.996 - 0.497 * abs(e - rsky2.x), 0.004, 0.996));
+    if (rsky2.x > 50.0) {   /* menus (nrcam.c, horizon sentinel 100): the background, all around */
+        if (asuint(rsky2.y) == 0xfffffffdu) return rskyc.rgb;   /* G1 garage (3D room in the ray scene): a miss = neutral */
+        if (asuint(rsky2.y) == 0xfffffffeu) {   /* drawn by the CPU (LFB): the finished frame's background pixels, upper band (the car sits in the middle) */
+            float2 sp = float2((0.5 + 0.5 * rel / 3.14159265) * (rsize.x - 1), (0.40 - 0.25 * e) * (rsize.y - 1));
+            [loop] for (int i = 0; i < 12; i++) {
+                float2 c = clamp(float2(sp.x + ((i & 1) ? 1 : -1) * (i >> 1) * 24.0 * rsize.x / 640.0, sp.y + (i >> 2) * 12.0 * rsize.y / 480.0), float2(0, 0), rsize.xy - 1);
+                float m = rtmask[uint2(c)]; if (m > 0.06 && m < 0.19) return rtframe[uint2(c)].rgb; }
+            return rskyc.rgb; }
+        uv = float2(0.5 + rel / 6.2831853, clamp(0.62 - 0.30 * e, 0.30, 0.92)); }
     Texture2D sk = rttex[NonUniformResourceIndex(asuint(rsky2.y))];
     float2 o = float2(0.004, 0.006);                                /* linear + 4 taps: soft, as seen through glass */
     return 0.25 * (sk.SampleLevel(rtlin, uv + o, 0).rgb + sk.SampleLevel(rtlin, uv - o, 0).rgb + sk.SampleLevel(rtlin, uv + float2(o.x, -o.y), 0).rgb + sk.SampleLevel(rtlin, uv + float2(-o.x, o.y), 0).rgb);
@@ -328,7 +337,7 @@ bool rt_issky(uint2 p) { float m = rtmask[p]; return m > 0.06 && m < 0.19; }
  * no value). The pattern is fixed per pixel (no temporal pass yet): the reflection pass blurs it, edge-aware. */
 RWTexture2D<float4>             rtgi : register(u1, space1);
 Texture2D<float4>               rtgis : register(t7, space1);
-float3 rt_gi_ref() { return rsky2.w > 0.5 && rsky2.w < 1.5 ? max(rskyc.rgb, 0.05) : float3(0.6, 0.6, 0.6); }
+float3 rt_gi_ref() { return rsky2.w > 0.5 && rsky2.w < 1.5 && rsky2.x < 50.0 ? max(rskyc.rgb, 0.05) : float3(0.6, 0.6, 0.6); }
 
 [numthreads(8, 8, 1)]
 void CSGi(uint2 id : SV_DispatchThreadID)
@@ -351,7 +360,7 @@ void CSGi(uint2 id : SV_DispatchThreadID)
                 float3 dir = normalize(tx * (s * cos(a)) + ty * (s * sin(a)) + n * sqrt(max(0.0, 1.0 - u)));
                 RtHit c = rt_trace_k(p, dir, 0.5, 0xffu, false, rgi.y);
                 float3 L;
-                if (!c.hit) L = rsky2.w > 0.5 ? rt_sky(dir) : ref;
+                if (!c.hit) L = rsky2.w > 0.5 && rsky2.x < 50.0 ? rt_sky(dir) : ref;   /* (menus, x = 100: the background is for reflections only, not a light: neutral as before) */
                 else {
                     RtMat m = rt_m(c.tri);
                     float3 alb = m.tex >= 0 ? rt_texel(m, c.bary).rgb * rt_rgb(m.color) : rt_rgb(m.color);

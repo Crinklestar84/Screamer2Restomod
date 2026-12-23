@@ -40,3 +40,7 @@ CreateFileA
 WriteFile
 CloseHandle
 VirtualProtect
+ReadProcessMemory
+CreateFileMappingA
+MapViewOfFileEx
+MoveFileExA

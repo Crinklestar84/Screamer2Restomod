@@ -39,6 +39,9 @@ static int ci_component(char *dir, const char *comp, int must_exist)
 }
 #endif
 
+/* The replays (REPxxxx.RPL) and Time Attack ghosts (attackN.rpl) of an extra track (phys_c.c s1x_apply) live in their own
+ * folder replays\<this>: the game names them after England's slot. Empty = the game's folder. */
+char dos_replay_dir[16];
 /* Convert a DOS path (as seen by the game) to a host path. */
 int dos_to_host(const char *dpath, char *out, size_t outsz)
 {
@@ -58,6 +61,10 @@ int dos_to_host(const char *dpath, char *out, size_t outsz)
         tok = strtok_r(NULL, "\\/", &save);
     }
 #ifdef _WIN32
+    if (dos_replay_dir[0] && root == rt.game_dir && n >= 2 && n < 32 && !strcasecmp(comps[n - 2], "replays") && (!strncasecmp(comps[n - 1], "REP", 3) || !strncasecmp(comps[n - 1], "attack", 6))) {
+        snprintf(comps[n], 64, "%s", comps[n - 1]); snprintf(comps[n - 1], 64, "%s", dos_replay_dir); n++;
+        snprintf(out, outsz, "%s", root); for (int i = 0; i < n - 1; i++) { strncat(out, "\\", outsz - strlen(out) - 1); strncat(out, comps[i], outsz - strlen(out) - 1); }
+        _mkdir(out); }
     snprintf(out, outsz, "%s", root);
     for (int i = 0; i < n; i++) { strncat(out, "\\", outsz - strlen(out) - 1); strncat(out, comps[i], outsz - strlen(out) - 1); }
 #else
@@ -217,11 +224,13 @@ int int21(CPU *c)
         dos_to_host(dos_str(c->edx), hp, sizeof hp);
         if (!getenv("S2SOUND") && strcasestr(dos_str(c->edx), ".386")) { LOG("open '%s' refused (sound disabled)", dos_str(c->edx)); SET_AX(c, 2); set_cf(c, 1); return 0; }
         {   /* env S2REDIR="a=hostpath;b=hostpath": a guest file name ending in a is read from hostpath instead (other games' data, e.g. Screamer Rally tracks) */
-            const char *r = getenv("S2REDIR"), *g = dos_str(c->edx); size_t gl = strlen(g);
-            while (r && *r) {
+            extern char dos_redir_extra[], dos_redir_cars[];   /* set at run time (phys_c.c: the extra tracks of the Arcade / Time Attack lists, the
+                                                                * Screamer Rally team's cars), looked at first */
+            const char *lists[2] = { dos_redir_extra[0] ? dos_redir_extra : getenv("S2REDIR"), dos_redir_cars }, *g = dos_str(c->edx); size_t gl = strlen(g); int done = 0;
+            for (int li = 0; li < 2 && !done; li++) for (const char *r = lists[li]; r && *r;) {
                 const char *eq = strchr(r, '='), *sc = strchr(r, ';'); if (!eq) break; if (!sc) sc = r + strlen(r);
                 size_t al = (size_t)(eq - r);
-                if (eq < sc && al <= gl && !strncasecmp(g + gl - al, r, al)) { snprintf(hp, sizeof hp, "%.*s", (int)(sc - eq - 1), eq + 1); LOG("open '%s' redirected to %s (S2REDIR)", g, hp); break; }
+                if (eq < sc && al <= gl && !strncasecmp(g + gl - al, r, al)) { snprintf(hp, sizeof hp, "%.*s", (int)(sc - eq - 1), eq + 1); LOG("open '%s' redirected to %s (S2REDIR)", g, hp); done = 1; break; }
                 r = *sc ? sc + 1 : sc;
             } }
         int mode = AL(c) & 3;
@@ -321,3 +330,6 @@ int int21(CPU *c)
     set_cf(c, 1);
     return 0;
 }
+
+char dos_redir_extra[512];   /* "a=hostpath;b=hostpath", like env S2REDIR (empty = none) */
+char dos_redir_cars[512];    /* the same for the cars (phys_c.c: the Screamer Rally team) */

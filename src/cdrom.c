@@ -19,7 +19,9 @@ static char bin_path[1024];
 static int playing, paused;
 static uint32_t play_start, play_end, play_pos_at_start, play_t0;
 uint32_t cd_play_lba(void);
+static volatile int alt_disc, alt_want, alt_on; static volatile uint32_t alt_start, alt_len;   /* other discs (end of file) */
 
+static void alt_play(uint32_t start);
 static void lba_to_msf(uint32_t lba, int *m, int *s, int *f) { lba += 150; *m = lba / 4500; *s = (lba / 75) % 60; *f = lba % 75; }
 
 int cdrom_open(const char *cue_path)
@@ -153,6 +155,7 @@ void cdrom_request(CPU *c)
         play_start = addr_to_lba(req[0xd], start); play_end = play_start + n;
         play_pos_at_start = play_start; play_t0 = host_ticks_ms(); playing = 1; paused = 0;
         LOG("cdrom: play LBA %u..%u (track %d)", play_start, play_end, ntrk ? trk[track_of(play_start)].number : 0);
+        alt_play(play_start);
         break; }
     case 133:             /* stop audio */
         if (playing) { play_pos_at_start = cd_play_lba(); playing = 0; paused = 1; }
@@ -169,9 +172,11 @@ void cdrom_request(CPU *c)
 
 /* separate handle for the audio thread */
 void *cdrom_audio_open(void) { return bin_path[0] ? fopen(bin_path, "rb") : NULL; }
+static int alt_read(uint32_t lba, uint8_t *out2352);
 int cdrom_read_audio_h(void *fh, uint32_t lba, uint8_t *out2352)
 {
     FILE *f = fh;
+    if (alt_on && lba >= play_start && lba < play_end) return alt_read(lba, out2352);
     for (int i = ntrk - 1; i >= 0; i--) if (lba >= trk[i].lba) {
         if (!trk[i].audio) return -1;
         uint64_t off = trk[i].file_off + (uint64_t)(lba - trk[i].lba) * 2352;
@@ -179,4 +184,69 @@ int cdrom_read_audio_h(void *fh, uint32_t lba, uint8_t *out2352)
         return fread(out2352, 1, 2352, f) == 2352 ? 0 : -1;
     }
     return -1;
+}
+
+/* Other discs (2026-12-21): the Screamer 1 and Screamer Rally CD images, for the extra tracks of the Arcade / Time Attack
+ * lists (phys_c.c s1x_apply -> cdrom_alt_play(disc, track)). While one is chosen, a race music the game plays (any audio
+ * track but the menu one, track 2) sounds from that disc's track for the map (Screamer 1: GEN.DAT CD_TRACKS, Screamer
+ * Rally: GAME.DAT MISC.DTR CD_TRACKS). The game still sees its own disc and track (positions, end of track); only the sound
+ * read by the mixer comes from the other disc, looped. */
+typedef struct { CdTrack trk[100]; int ntrk; char path[1024]; uint32_t end_lba; } AltDisc;
+static AltDisc alt[3];   /* [1] Screamer 1, [2] Screamer Rally */
+
+int cdrom_alt_open(int which, const char *cue_path)
+{
+    if (which < 1 || which > 2) return -1;
+    AltDisc *A = &alt[which]; static const char *nm[3] = { "", "Screamer 1", "Screamer Rally" };
+    FILE *f = fopen(cue_path, "r"); if (!f) { LOG("cdrom: %s disc not found (%s): its tracks play Screamer 2 music", nm[which], cue_path); return -1; }
+    char line[512]; int cur = -1;
+    while (fgets(line, sizeof line, f)) {
+        char *p = line; while (isspace((unsigned char)*p)) p++;
+        if (!strncasecmp(p, "FILE", 4)) {
+            char *q1 = strchr(p, '"'), *q2 = q1 ? strchr(q1 + 1, '"') : 0;
+            if (q1 && q2) { char dir[1024]; snprintf(dir, sizeof dir, "%s", cue_path);
+                char *sl = strrchr(dir, '/'), *bs = strrchr(dir, '\\'); if (bs > sl) sl = bs; if (sl) sl[1] = 0; else dir[0] = 0;
+                snprintf(A->path, sizeof A->path, "%s%.*s", dir, (int)(q2 - q1 - 1), q1 + 1); }
+        } else if (!strncasecmp(p, "TRACK", 5)) {
+            int n; char mode[32];
+            if (sscanf(p + 5, "%d %31s", &n, mode) == 2 && A->ntrk < 99) { cur = A->ntrk++; A->trk[cur].number = n; A->trk[cur].audio = !strncasecmp(mode, "AUDIO", 5); }
+        } else if (!strncasecmp(p, "INDEX", 5) && cur >= 0) {
+            int idx, m, s, fr;
+            if (sscanf(p + 5, "%d %d:%d:%d", &idx, &m, &s, &fr) == 4 && idx == 1) { uint32_t ff = (m * 60 + s) * 75 + fr; A->trk[cur].file_off = (uint64_t)ff * 2352; A->trk[cur].lba = ff; }
+        }
+    }
+    fclose(f);
+    FILE *b = fopen(A->path, "rb"); if (!b) { LOG("cdrom: %s disc image missing (%s)", nm[which], A->path); A->ntrk = 0; return -1; }
+    fseek(b, 0, SEEK_END); A->end_lba = (uint32_t)((uint64_t)ftell(b) / 2352); fclose(b);
+    LOG("cdrom: %s disc %s, %d tracks (music of its tracks)", nm[which], A->path, A->ntrk);
+    return 0;
+}
+/* the extra track chosen: its disc (1 Screamer 1, 2 Screamer Rally, 0 none) and audio track */
+void cdrom_alt_play(int disc, int track)
+{
+    int want = disc >= 1 && disc <= 2 && alt[disc].ntrk ? track : 0;
+    if (want != alt_want || disc != alt_disc) LOG("cdrom: race music %s", want ? (disc == 2 ? "from the Screamer Rally disc" : "from the Screamer 1 disc") : "from the Screamer 2 disc");
+    alt_on = 0; alt_disc = want ? disc : 0; alt_want = want;
+}
+static void alt_play(uint32_t start)
+{
+    alt_on = 0;
+    if (!alt_want || !ntrk || trk[track_of(start)].number == 2) return;   /* menu music stays */
+    const AltDisc *A = &alt[alt_disc];
+    for (int i = 0; i < A->ntrk; i++) if (A->trk[i].number == alt_want && A->trk[i].audio) {
+        uint32_t e = i + 1 < A->ntrk ? A->trk[i + 1].lba : A->end_lba;
+        alt_start = A->trk[i].lba; alt_len = e > alt_start ? e - alt_start : 1; alt_on = 1;
+        LOG("cdrom: playing %s disc track %d instead (%u sectors)", alt_disc == 2 ? "Screamer Rally" : "Screamer 1", alt_want, alt_len);
+        return;
+    }
+}
+static int alt_read(uint32_t lba, uint8_t *out2352)
+{
+    static FILE *af[3]; int d = alt_disc;
+    if (d < 1 || d > 2) return -1;
+    if (!af[d]) af[d] = fopen(alt[d].path, "rb"); if (!af[d]) return -1;
+    uint32_t rel = lba >= play_start ? lba - play_start : 0;
+    uint64_t off = (uint64_t)(alt_start + rel % alt_len) * 2352;
+    fseek(af[d], (long)off, SEEK_SET);   /* images under 2 GB */
+    return fread(out2352, 1, 2352, af[d]) == 2352 ? 0 : -1;
 }

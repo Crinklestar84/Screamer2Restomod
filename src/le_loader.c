@@ -10,12 +10,18 @@ static uint16_t rd16(const uint8_t *p) { return p[0] | p[1] << 8; }
 
 int le_load(const char *path, uint32_t new_base, LEImage *img, void *(*map)(uint32_t lin, uint32_t size))
 {
+#ifdef _WIN64
+    /* the 3Dfx program's data is built in (s2_3dfx_data.c) */
+    extern const unsigned s2_3dfx_size; extern const unsigned long long s2_3dfx_image[];
+    long sz = (long)s2_3dfx_size; uint8_t *d = malloc(sz); if (!d) return -1; memcpy(d, s2_3dfx_image, sz); path = "S2_3DFX (built in)";
+#else
     FILE *f = fopen(path, "rb");
     if (!f) { LOG("le: cannot open %s", path); return -1; }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
     uint8_t *d = malloc(sz);
     if (fread(d, 1, sz, f) != (size_t)sz) { fclose(f); free(d); return -1; }
     fclose(f);
+#endif
 
     uint32_t o = rd32(d + 0x3c);
     if (o + 2 > (uint32_t)sz || memcmp(d + o, "LE", 2)) {

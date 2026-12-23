@@ -1,17 +1,18 @@
-/* s2install: installs Screamer 2 Restomod from the user's own Screamer 2 CD image and S2_3DFX.EXE (3Dfx update).
- *   s2install <image.cue | image.iso> <install folder> <S2_3DFX.EXE> <kit folder>
- * The kit folder holds what the release ships: s2rc.exe, the compiler (bin\clang.exe, bin\lld-link.exe), clang's own
- * headers (clang-include\), include\ (runtime headers; include\win = win\include), lib\ (s2r_runtime.lib = the runtime
- * objects, Windows import libraries). tools\mkkit.cmd makes it.
- * Steps (each printed as "STEP n/7 text", for the launcher):
- *   1 inputs checked before anything is written: S2_3DFX.EXE (SHA-1), the CD image: cue sheet read (one file or one file per track), the data track's ISO 9660 volume must be SCREAM2
+/* s2install: installs Screamer 2 Restomod from the user's own Screamer 2 CD or its image.
+ *   s2install <image.cue | image.iso> <install folder> <kit folder>
+ * The kit folder holds what the release ships: S2Restomod.exe (the game program, ready-built: this port with the converted code of
+ * the free 3Dfx update), default settings, the bonus art, hd\. tools\mkkit.cmd makes it.
+ * Steps (each printed as "STEP n/5 text", for the launcher):
+ *   1 the CD image checked before anything is written: cue sheet read (one file or one file per track), the data track's ISO 9660 volume must be SCREAM2
  *   2 game files: the CD folders the original installer copies (ANIMS CONFIG DATA GFX REPLAYS TABS) into S2\
  *   3 settings the original installer wrote: S2\SCREAMER.CFG (DOS paths), S2\CONFIG\SETUP.CFG (sound card defaults),
  *     S2\CONFIG\CONTROLS.CFG (= DEFCTRL.CFG from the CD)
- *   4 S2_3DFX.EXE copied into S2\
- *   5 the CD image as one file, cd\SCREAM2.bin + cd\SCREAM2.cue (an ISO becomes raw 2352-byte sectors, no music)
- *   6 tools\s2rc translates S2_3DFX.EXE into build\rc_gen.c
- *   7 compile + link -> S2Restomod.exe, default S2Restomod.ini
+ *   4 the CD image as one file, cd\SCREAM2.bin + cd\SCREAM2.cue (an ISO becomes raw 2352-byte sectors, no music)
+ *   5 S2Restomod.exe, default S2Restomod.ini
+ *   s2install --add S1|SR <image or drive> <install folder> <kit folder>    bonus content from the Screamer 1 / Screamer
+ *     Rally CD into an installed game (s2extra.h)
+ *   s2install --update <install folder> <kit folder>     step 5 again in an installed game (a new version)
+ *   s2install --hd <install folder> <kit folder>     HD car pictures (s2hd.h)
  * Nothing is downloaded or sent anywhere. Exit code 0 = installed; on an error the last line says why. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -23,17 +24,17 @@
 #include <stdarg.h>
 #include <winioctl.h>
 #include <ntddcdrm.h>
+#include "version.h"
 
-static const char EXE_SHA1[] = "18fb6c1fade050ddb815e16e5862ebc888cb75ce";   /* S2_3DFX.EXE, 1,055,262 bytes */
 #define RAW 2352
 #define GAME_BYTES (190LL << 20)   /* S2\\ after install */
-#define BUILD_BYTES (120LL << 20)  /* build\\ + the game exe */
+#define BUILD_BYTES (20LL << 20)  /* the game program */
 
 static void die(const char *fmt, ...)
 {
     va_list a; va_start(a, fmt); printf("ERROR: "); vprintf(fmt, a); printf("\n"); va_end(a); fflush(stdout); exit(1);
 }
-static void step(int n, const char *what) { printf("STEP %d/7 %s\n", n, what); fflush(stdout); }
+static void step(int n, const char *what) { printf("STEP %d/5 %s\n", n, what); fflush(stdout); }
 
 /* ---------------------------------------------------------------- SHA-1 (FIPS 180-1) */
 typedef struct { uint32_t h[5]; uint64_t n; uint8_t b[64]; } Sha1;
@@ -115,7 +116,7 @@ static void read_cue(const char *cue)
             sscanf(p + 5, "%d", &t->number);
             t->audio = strstr(p, "AUDIO") != NULL; t->mode2048 = strstr(p, "/2048") != NULL;
             if (!t->audio && !strstr(p, "MODE1")) die("cue sheet: track %d is not MODE1 or AUDIO", t->number);
-        } else if (!_strnicmp(p, "INDEX 01", 8) && ntrk) trk[ntrk - 1].index1 = msf(p + 8);
+        } else if (!_strnicmp(p, "INDEX", 5) && ntrk) { int ix = -1, at = 0; if (sscanf(p + 5, "%d %n", &ix, &at) == 1 && ix == 1) trk[ntrk - 1].index1 = msf(p + 5 + at); }
         else if (!_strnicmp(p, "PREGAP", 6) && ntrk) trk[ntrk - 1].pregap = msf(p + 6);
     }
     fclose(f);
@@ -282,8 +283,8 @@ static void run(const char *cmd, const char *what)
     if (code) die("%s failed (exit code %lu)", what, code);
 }
 
-/* opens the CD image (cue sheet or ISO), checks the volume name, returns the number of music tracks; pvd = volume descriptor */
-static int open_cd(const char *img, uint8_t *pvd)
+/* opens the CD image (cue sheet or ISO) or drive; returns the number of music tracks; pvd = volume descriptor, vol = its name */
+static int open_image(const char *img, uint8_t *pvd, char vol[33])
 {
     size_t il = strlen(img);
     if ((il == 2 || il == 3) && isalpha((unsigned char)img[0]) && img[1] == ':') {   /* a real CD in drive X: */
@@ -312,35 +313,75 @@ static int open_cd(const char *img, uint8_t *pvd)
     read_sec(trk[0].index1 + 16, pvd);
 volume:
     if (memcmp(pvd + 1, "CD001", 5)) die("this is not a CD-ROM image (no ISO 9660 volume)");
-    char vol[33] = { 0 }; memcpy(vol, pvd + 40, 32); for (int k = 31; k >= 0 && vol[k] == ' '; k--) vol[k] = 0;
-    if (strcmp(vol, "SCREAM2")) die("this CD is \"%s\", not Screamer 2 (SCREAM2)", vol);
+    memset(vol, 0, 33); memcpy(vol, pvd + 40, 32); for (int k = 31; k >= 0 && vol[k] == ' '; k--) vol[k] = 0;
     int naudio = 0; for (int i = 0; i < ntrk; i++) naudio += trk[i].audio;
     return naudio;
 }
-static void check_exe(const char *exe)
+static int open_cd(const char *img, uint8_t *pvd)
 {
-    char h[41]; sha1_file(exe, h); if (strcmp(h, EXE_SHA1)) die("%s is not the expected S2_3DFX.EXE (3Dfx update)", exe);
+    char vol[33]; int n = open_image(img, pvd, vol); if (strcmp(vol, "SCREAM2")) die("this CD is \"%s\", not Screamer 2 (SCREAM2)", vol); return n;
+}
+
+#include "s2conv.h"
+#include "s2extra.h"
+#include "s2hd.h"
+
+/* S2Restomod.ini: the default settings (kit\default_ini.txt); in an ini already there only the missing ones are added at
+ * the end, the player's own values stay */
+static void write_settings(const char *dest, const char *kit)
+{
+    char p[MAX_PATH], q[MAX_PATH]; snprintf(q, sizeof q, "%s\\default_ini.txt", kit); snprintf(p, sizeof p, "%s\\S2Restomod.ini", dest);
+    if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) { if (!CopyFileA(q, p, FALSE)) die("cannot write %s", p); }
+    else {
+        Buf o = disk_read(p), d = disk_read(q); int added = 0; b_add(&o, "", 1); o.n--;
+        for (char *l = (char *)d.p, *e = l + d.n; l < e;) { char *z = l; while (z < e && *z != '\n') z++; char line[256]; int n = (int)(z - l); if (n && l[n - 1] == '\r') n--; if (n > 255) n = 255; memcpy(line, l, n); line[n] = 0; l = z + 1;
+            char *eq = strchr(line, '='); if (line[0] == '#' || !eq) continue; int have = 0, k = (int)(eq - line) + 1;
+            for (const char *t = (const char *)o.p; t && *t; t = strchr(t, '\n'), t = t ? t + 1 : t) { const char *u = t; while (*u == '#' || *u == ' ') u++; if (!_strnicmp(u, line, k)) have = 1; }   /* a line the player switched off with # stays off */
+            if (!have) { if (o.n && o.p[o.n - 1] != '\n') b_add(&o, "\n", 1); b_add(&o, line, strlen(line)); b_add(&o, "\n", 1); b_add(&o, "", 1); o.n--; added++; } }
+        if (added) write_file(p, o.p, o.n); }
+    snprintf(q, sizeof q, "%s\\default_sky.txt", kit); snprintf(p, sizeof p, "%s\\S2N_sky.txt", dest); CopyFileA(q, p, TRUE);   /* per-track light settings; kept if there */
+}
+/* the last step: the ready-built game program, the settings, the version */
+static void put_game(const char *dest, const char *kit)
+{
+    char p[MAX_PATH], q[MAX_PATH];
+    step(5, "Installing the game program");
+    snprintf(q, sizeof q, "%s\\S2Restomod.exe", kit); snprintf(p, sizeof p, "%s\\S2Restomod.exe", dest);
+    if (GetFileAttributesA(q) == INVALID_FILE_ATTRIBUTES) die("installer files are missing (S2Restomod.exe)");
+    if (!CopyFileA(q, p, FALSE)) { if (GetLastError() == ERROR_SHARING_VIOLATION || GetLastError() == ERROR_ACCESS_DENIED) die("the game is running: close it first"); die("cannot write %s", p); }
+    write_settings(dest, kit);
+    snprintf(p, sizeof p, "%s\\version.txt", dest); write_file(p, S2R_VERSION "\r\n", strlen(S2R_VERSION) + 2);
+    /* 0.0.1 built the game here: its work files are not needed any more */
+    static const char *old[] = { "rc_gen.c", "rc_gen.o" };
+    for (int i = 0; i < 2; i++) { snprintf(p, sizeof p, "%s\\build\\%s", dest, old[i]); DeleteFileA(p); }
+    snprintf(p, sizeof p, "%s\\build", dest); RemoveDirectoryA(p);   /* only if empty */
 }
 
 int main(int argc, char **argv)
 {
-    /* quick checks for the launcher: --check-cd <image> prints "OK <music tracks>", --check-exe <file> prints "OK" */
+    /* quick checks for the launcher: --check-cd <image> prints "OK <music tracks>" */
     if (argc == 3 && !strcmp(argv[1], "--check-cd")) {   /* volume name + every game file present with its size */
         uint8_t pvd[2048]; int n = open_cd(argv[2], pvd); verify_only = 1;
         walk(*(uint32_t *)(pvd + 156 + 2), *(uint32_t *)(pvd + 156 + 10), "", "", 1); check_all_found();
         printf("OK %d %lld\n", n, (image_bytes() + GAME_BYTES + BUILD_BYTES) >> 20); return 0; }
-    if (argc == 3 && !strcmp(argv[1], "--check-exe")) { check_exe(argv[2]); printf("OK\n"); return 0; }
-    if (argc != 5) { printf("usage: s2install <image.cue | image.iso> <install folder> <S2_3DFX.EXE> <kit folder>\n"
-                            "       s2install --check-cd <image>   |   s2install --check-exe <S2_3DFX.EXE>\n"); return 2; }
-    const char *img = argv[1], *exe = argv[3], *kit = argv[4]; char dest[MAX_PATH];
+    if (argc == 4 && !strcmp(argv[1], "--check-extra")) { uint8_t pvd[2048]; int n = extra_open(extra_of(argv[2]), argv[3], pvd); printf("OK %d %lld\n", n, extra_need() >> 20); return 0; }
+    if (argc == 6 && !strcmp(argv[1], "--add")) { char d[MAX_PATH]; if (!GetFullPathNameA(argv[4], MAX_PATH, d, NULL)) die("bad install folder"); add_extra(extra_of(argv[2]), argv[3], d, argv[5]); return 0; }
+    if (argc == 4 && !strcmp(argv[1], "--hd")) { char d[MAX_PATH]; if (!GetFullPathNameA(argv[2], MAX_PATH, d, NULL)) die("bad install folder"); make_hd(d, argv[3]); return 0; }
+    if (argc == 4 && !strcmp(argv[1], "--update")) { char d[MAX_PATH], e[MAX_PATH]; if (!GetFullPathNameA(argv[2], MAX_PATH, d, NULL)) die("bad install folder");
+        snprintf(e, sizeof e, "%s\\S2\\CONFIG\\DEFCTRL.CFG", d); if (GetFileAttributesA(e) == INVALID_FILE_ATTRIBUTES) die("no game in %s", d); put_game(d, argv[3]); printf("DONE %s\\S2Restomod.exe\n", d); return 0; }
+    if (argc != 4) { printf("usage: s2install <image.cue | image.iso> <install folder> <kit folder>\n"
+                            "       s2install --add S1|SR <image> <install folder> <kit folder>   (Screamer 1 / Screamer Rally bonus content)\n"
+                            "       s2install --update <install folder> <kit folder>\n"
+                            "       s2install --hd <install folder> <kit folder>   (HD car pictures)\n"
+                            "       s2install --check-cd <image>   |   --check-extra S1|SR <image>\n"); return 2; }
+    const char *img = argv[1], *kit = argv[3]; char dest[MAX_PATH];
     if (!GetFullPathNameA(argv[2], MAX_PATH, dest, NULL)) die("bad install folder");
 
-    step(1, "Checking the CD image and S2_3DFX.EXE");
-    check_exe(exe);
+    step(1, "Checking the CD image");
     uint8_t pvd[2048]; int naudio = open_cd(img, pvd);
     printf("CD: Screamer 2, %d music tracks\n", naudio);
 
-    {   /* disk space: the game files, the one-file CD image, the build */
+    {   /* disk space: the game files, the one-file CD image, the game program */
         long long need = image_bytes() + GAME_BYTES + BUILD_BYTES; ULARGE_INTEGER fr; char root[MAX_PATH]; snprintf(root, sizeof root, "%.3s", dest);
         if (GetDiskFreeSpaceExA(root, &fr, NULL, NULL) && (long long)fr.QuadPart < need)
             die("not enough disk space on %.2s (%lld MB needed, %lld MB free)", dest, need >> 20, (long long)(fr.QuadPart >> 20));
@@ -364,28 +405,12 @@ int main(int argc, char **argv)
     { char a[MAX_PATH], b[MAX_PATH]; snprintf(a, sizeof a, "%s\\S2\\CONFIG\\DEFCTRL.CFG", dest); snprintf(b, sizeof b, "%s\\S2\\CONFIG\\CONTROLS.CFG", dest);
       if (!CopyFileA(a, b, FALSE)) die("cannot write %s", b); }
 
-    step(4, "Copying S2_3DFX.EXE");
-    snprintf(p, sizeof p, "%s\\S2\\S2_3DFX.EXE", dest); if (!CopyFileA(exe, p, FALSE)) die("cannot write %s", p);
-
-    step(5, "Copying the CD image (music)");
+    step(4, "Copying the CD image (music)");
     write_image(dest);
     if (data_f) fclose(data_f);
     if (drive_h != INVALID_HANDLE_VALUE) CloseHandle(drive_h);
 
-    step(6, "Translating the game into C");
-    char cmd[8192], bdir[MAX_PATH]; snprintf(bdir, sizeof bdir, "%s\\build", dest); mkdirs(bdir);
-    snprintf(cmd, sizeof cmd, "\"%s\\s2rc.exe\" \"%s\\S2\\S2_3DFX.EXE\" \"%s\\rc_gen.c\"", kit, dest, bdir); run(cmd, "the translation (s2rc)");
-
-    step(7, "Building the game (a few minutes)");
-    snprintf(cmd, sizeof cmd, "\"%s\\bin\\clang.exe\" --target=x86_64-pc-windows-msvc -O2 -ffunction-sections -fno-builtin -fno-stack-protector -mno-stack-arg-probe "
-             "-nostdinc -isystem \"%s\\clang-include\" -I\"%s\\include\" -I\"%s\\include\\win\" -Wno-everything -c \"%s\\rc_gen.c\" -o \"%s\\rc_gen.o\"", kit, kit, kit, kit, bdir, bdir);
-    run(cmd, "the compiler");
-    snprintf(cmd, sizeof cmd, "\"%s\\bin\\lld-link.exe\" /nologo /out:\"%s\\S2Restomod.exe\" /entry:s2_start /subsystem:windows /nodefaultlib /machine:x64 /dynamicbase:no /highentropyva:no "
-             "/stack:0x4000000,0x4000000 \"%s\\rc_gen.o\" /wholearchive:\"%s\\lib\\s2r_runtime.lib\" /libpath:\"%s\\lib\" "
-             "d3d12.lib dxgi.lib gdi32.lib kernel32.lib msvcrt.lib ntdll.lib opengl32.lib user32.lib winmm.lib", kit, dest, bdir, kit, kit);
-    run(cmd, "the linker");
-    snprintf(p, sizeof p, "%s\\S2Restomod.ini", dest);
-    if (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES) { const char *ini = "renderer=d3d12\n"; write_file(p, ini, strlen(ini)); }
+    put_game(dest, kit);
     printf("DONE %s\\S2Restomod.exe\n", dest);
     return 0;
 }

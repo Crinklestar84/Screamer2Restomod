@@ -54,6 +54,11 @@ uint32_t rt_heap_base = 0x10000000u;
 typedef struct { uint32_t lin, size; int used; } HeapBlock;
 static HeapBlock hb[4096]; static int nhb;
 
+uint32_t heap_used_top(void)   /* end of the highest block in use (fluid display test: memory compared up to there) */
+{
+    uint32_t t = HEAP_BASE; for (int i = 0; i < nhb; i++) if (hb[i].used && hb[i].lin + hb[i].size > t) t = hb[i].lin + hb[i].size;
+    return t;
+}
 uint32_t heap_alloc(uint32_t size)
 {
     size = (size + 0xfff) & ~0xfffu;
